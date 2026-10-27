@@ -2,7 +2,7 @@
 name = "zcash_zkv"
 version = "0.2.0-rc2"
 edition = "2021"
-rust-version = "1.91"
+rust-version = "1.97"
 license = "MIT OR Apache-2.0"
 description = "A Redis-style key-value store backed by Zcash Orchard memos."
 repository = "https://github.com/zecrocks/zkv"
@@ -43,7 +43,7 @@ bech32 = "0.11"
 hex = { workspace = true }
 rand = { workspace = true }
 rusqlite = { workspace = true }
-secp256k1 = { version = "0.29", features = ["serde", "recovery"] }
+secp256k1 = { version = "0.33", features = ["serde", "recovery"] }
 secrecy = "0.8"
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -68,8 +68,8 @@ nonempty = { version = "0.11", default-features = false }
 # their upstream keys so no `use` path changes; they are pinned `=1.0.0` because
 # the wallet layer pins them that way. See the Zcash block in the workspace
 # Cargo.toml for the whole arrangement and the lockstep rule.
-orchard = { package = "zakura-orchard", version = "=1.0.0", default-features = false }
-sapling = { package = "zakura-sapling-crypto", version = "=1.0.0" }
+orchard = { package = "zakura-orchard", version = "4.0", default-features = false }
+sapling = { package = "zakura-sapling-crypto", version = "4.0" }
 transparent = { workspace = true }
 zcash_address = { workspace = true }
 zcash_client_backend = { workspace = true }

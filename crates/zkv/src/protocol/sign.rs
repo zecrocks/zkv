@@ -242,12 +242,12 @@ fn digest(payload: &[u8]) -> [u8; 32] {
 /// lets a reader recover the signer's pubkey from the signature, so the memo
 /// identifies *who* signed it without carrying the pubkey on the wire.
 pub fn sign_command(sk: &secp256k1::SecretKey, payload: &[u8]) -> [u8; SIG_LEN] {
-    let secp = secp256k1::Secp256k1::signing_only();
     let msg = secp256k1::Message::from_digest(digest(payload));
-    let (recid, compact) = secp.sign_ecdsa_recoverable(&msg, sk).serialize_compact();
+    let (recid, compact) =
+        RecoverableSignature::sign_ecdsa_recoverable(msg, sk).serialize_compact();
     let mut out = [0u8; SIG_LEN];
     out[..64].copy_from_slice(&compact);
-    out[64] = recid.to_i32() as u8;
+    out[64] = recid.to_u8();
     out
 }
 
@@ -261,11 +261,12 @@ pub fn recover_signer(payload: &[u8], sig_hex: &str) -> Option<secp256k1::Public
     if sig_bytes.len() != SIG_LEN {
         return None;
     }
-    let recid = RecoveryId::from_i32(sig_bytes[64] as i32).ok()?;
+    // Strict: only 0..=3, never masked, so a byte outside that range is a
+    // malformed signature rather than an alias of a valid one.
+    let recid = RecoveryId::try_from(i32::from(sig_bytes[64])).ok()?;
     let sig = RecoverableSignature::from_compact(&sig_bytes[..64], recid).ok()?;
     let msg = secp256k1::Message::from_digest(digest(payload));
-    let secp = secp256k1::Secp256k1::verification_only();
-    secp.recover_ecdsa(&msg, &sig).ok()
+    sig.recover_ecdsa(msg).ok()
 }
 
 /// Verify that `sig_hex` is a valid signature over `payload` by `pk`.
@@ -333,5 +334,5 @@ pub fn parse_pubkey(s: &str) -> Option<secp256k1::PublicKey> {
 /// writer is known by in the registry is exactly this, so a caller can check
 /// "am I authorized?" by deriving its own pubkey and consulting the registry.
 pub fn pubkey_of(sk: &secp256k1::SecretKey) -> secp256k1::PublicKey {
-    sk.public_key(&secp256k1::Secp256k1::signing_only())
+    sk.public_key()
 }

@@ -948,9 +948,8 @@ mod tests {
     use zcash_protocol::memo::Memo;
 
     fn keypair() -> (secp256k1::SecretKey, secp256k1::PublicKey) {
-        let secp = secp256k1::Secp256k1::new();
-        let sk = secp256k1::SecretKey::from_slice(&[0x42u8; 32]).unwrap();
-        let pk = sk.public_key(&secp);
+        let sk = secp256k1::SecretKey::from_secret_bytes([0x42u8; 32]).unwrap();
+        let pk = sk.public_key();
         (sk, pk)
     }
 
@@ -2196,9 +2195,8 @@ mod tests {
     // ===== Owner / Writer registry persistence =====
 
     fn keypair_from(seed: u8) -> (secp256k1::SecretKey, secp256k1::PublicKey) {
-        let secp = secp256k1::Secp256k1::new();
-        let sk = secp256k1::SecretKey::from_slice(&[seed; 32]).unwrap();
-        let pk = sk.public_key(&secp);
+        let sk = secp256k1::SecretKey::from_secret_bytes([seed; 32]).unwrap();
+        let pk = sk.public_key();
         (sk, pk)
     }
 

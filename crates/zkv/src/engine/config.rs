@@ -44,6 +44,11 @@ pub(crate) const WALLET: &str = "default";
 /// agree or the two sides commit transactions to different consensus branches.
 const ZECD_REGTEST_NU63_HEIGHT: &str = "ZECD_REGTEST_NU63_HEIGHT";
 
+/// zecd's environment variable for the regtest NU7 activation height. zkv's
+/// regtest chain schedules no NU7 (see `crate::network`), which is what zecd
+/// does when this is unset, so a set value is a disagreement.
+const ZECD_REGTEST_NU7_HEIGHT: &str = "ZECD_REGTEST_NU7_HEIGHT";
+
 /// Build the zecd configuration for one zkv database.
 pub(crate) fn app_config(
     db_dir: &Path,
@@ -295,11 +300,21 @@ fn upstream_token(network: Network, conn: &ConnectionArgs) -> Result<String, Eng
 /// against a conflicting value rather than quietly overriding what an operator
 /// asked for.
 ///
+/// NU7 is the same arrangement in the other direction: zkv's regtest chain
+/// has none and zecd schedules none while its variable is unset, so a set
+/// value is refused rather than cleared.
+///
 /// zecd's other regtest heights (NU5/NU6 at 1, NU6.1/NU6.2 at 4) are compiled
 /// into zecd and already match [`crate::network`]'s.
 fn align_regtest_activation(network: Network) -> Result<(), EngineError> {
     if network != Network::Regtest {
         return Ok(());
+    }
+    if let Ok(found) = std::env::var(ZECD_REGTEST_NU7_HEIGHT) {
+        return Err(EngineError::Unsupported(format!(
+            "{ZECD_REGTEST_NU7_HEIGHT} is set to '{found}', but this build's regtest chain \
+             does not activate NU7. Unset it so the wallet engine and zkv agree on the chain"
+        )));
     }
     let want = REGTEST_NU6_3_HEIGHT.to_string();
     match std::env::var(ZECD_REGTEST_NU63_HEIGHT) {
@@ -462,6 +477,14 @@ mod tests {
             REGTEST_NU6_3_HEIGHT.to_string(),
         );
         align_regtest_activation(Network::Regtest).unwrap();
+
+        // zkv's regtest chain has no NU7, so a node told to schedule one would
+        // build against a different chain.
+        // Safety: this test owns the regtest variables (see above).
+        unsafe { std::env::set_var(ZECD_REGTEST_NU7_HEIGHT, "12") };
+        let refused = align_regtest_activation(Network::Regtest);
+        unsafe { std::env::remove_var(ZECD_REGTEST_NU7_HEIGHT) };
+        assert!(matches!(refused, Err(EngineError::Unsupported(_))));
 
         // A non-regtest database never consults it.
         align_regtest_activation(Network::Main).unwrap();

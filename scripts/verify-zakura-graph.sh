@@ -39,11 +39,15 @@ import sys
 from collections import defaultdict
 
 FORBIDDEN = {
-    # zakura-core/common (the proving/protocol stack).
+    # zakura-core/common (the proving/protocol stack). From the 2.x family it also
+    # forks the protocol-level crates the 1.x family still took from crates.io.
     "orchard", "sapling-crypto", "zcash_primitives", "zcash_keys", "zcash_proofs",
     "halo2_proofs", "halo2_gadgets", "halo2_poseidon", "halo2_legacy_pdqsort",
     "pasta_curves", "sinsemilla", "reddsa", "redjubjub", "bellman", "bls12_381",
-    "jubjub", "pairing",
+    "jubjub", "pairing", "equihash",
+    "zcash_protocol", "zcash_address", "zcash_transparent", "zip321",
+    # From the 3.0 family it forks note encryption too (`zakura-note-encryption`).
+    "zcash_note_encryption",
     # zakura-core/wallet-libraries (the wallet layer).
     "zcash_client_backend", "zcash_client_sqlite", "pczt",
 }

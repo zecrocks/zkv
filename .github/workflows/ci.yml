@@ -95,18 +95,19 @@ jobs:
             crates/zkv/src/gui/assets/forms.js
 
   msrv:
-    name: msrv (1.91)
+    name: msrv (1.97)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
 
-      # Validates the declared `rust-version = "1.91"`. The floor is set by the
-      # Zakura Common stack: every `zakura-*` crate declares 1.91, and zkv is on
-      # that stack because zecd is (see the Zcash block in Cargo.toml). It used
-      # to be 1.88, librustzcash's own wallet-stack floor. Default features (so
+      # Validates the declared `rust-version = "1.97"`. The floor is set by the
+      # Zakura Common stack: every `zakura-*` crate of the 4.0 family declares
+      # 1.97, and zkv is on that stack because zecd is (see the Zcash block in
+      # Cargo.toml). It was 1.91 on the 1.0 family, and 1.88 (librustzcash's
+      # own wallet-stack floor) before that. Default features (so
       # the `gui`/axum path is included); `desktop`/Tauri is excluded as it
       # needs system webview libs, which only the `desktop` job installs.
-      - uses: dtolnay/rust-toolchain@1.91
+      - uses: dtolnay/rust-toolchain@1.97
 
       - uses: Swatinem/rust-cache@v2
 

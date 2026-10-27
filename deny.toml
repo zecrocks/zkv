@@ -18,6 +18,21 @@ ignore = [
     # "Unmaintained" is informational, not a vulnerability. Revisit once the
     # upstream Zcash/age crates migrate off it.
     "RUSTSEC-2026-0173",
+    # basic-toml unmaintained. Reached only through i18n-config 0.4.8 (its
+    # newest release), which both `age` lines' `fl!` proc-macros use to read
+    # age's own i18n.toml at compile time; nothing parses runtime input with
+    # it. zecd accepts the same advisory. Drop this once i18n-config or age
+    # moves off it.
+    { id = "RUSTSEC-2026-0374", reason = "build-time only, via age's i18n proc-macros; no maintained release of i18n-config avoids it" },
+    # crypto-bigint 0.5.5 has secret-dependent branches in operations meant to
+    # be constant-time; only 0.7.6 is fixed, and elliptic-curve 0.13 pins 0.5.
+    # It reaches the tree only through zecd's age 0.12.1 (its newest release)
+    # -> p256, which age uses for its P-256 tag recipients. Neither zkv nor the
+    # wallet engine encrypts to one: `keys.toml` is wrapped to an X25519
+    # identity (or, in the engine, a scrypt passphrase), so no secret meets
+    # P-256 arithmetic. zecd accepts the same advisory on the same reasoning.
+    # Drop this once age moves to p256 0.14.
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 timing leaks: reached only via age's P-256 recipients, which neither zkv nor zecd uses; no age release on a fixed version yet" },
 ]
 
 [licenses]

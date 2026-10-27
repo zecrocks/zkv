@@ -24,9 +24,13 @@ use std::sync::OnceLock;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use tracing::error;
+use zcash_client_backend::data_api::{
+    enhance_pir::EnhancementMode, status::TransactionStatusMode,
+    transparent_ledger::TransparentLedgerMode,
+};
 use zcash_client_sqlite::{
     chain::init::init_blockmeta_db, util::SystemClock, wallet::init::init_wallet_db, FsBlockDb,
-    WalletDb,
+    WalletDb, WalletHandleModes,
 };
 use zcash_protocol::consensus::Parameters;
 
@@ -609,6 +613,14 @@ pub(crate) fn configure_sqlite(conn: &rusqlite::Connection) -> rusqlite::Result<
 /// Open a `data.sqlite` [`WalletDb`] on a connection pre-configured by
 /// [`configure_sqlite`]. Mirrors `WalletDb::for_path` (open + load the `array`
 /// vtab module) but lets us set the pragmas first, via `from_connection`.
+///
+/// Every handle also names its request-routing modes, the public ones, as the
+/// wallet engine's own handles do. The wallet layer does not persist the choice
+/// and treats an unset mode as a refusal: `get_wallet_summary` and several
+/// other balance reads fail closed on an unconfigured handle, shielded-only
+/// wallets included. One `WalletHandleModes` literal sets every lane, so a lane
+/// added upstream is a compile error here rather than a read that starts
+/// failing.
 fn open_wallet_conn<P: Parameters + 'static>(
     path: impl AsRef<Path>,
     params: P,
@@ -616,12 +628,13 @@ fn open_wallet_conn<P: Parameters + 'static>(
     let conn = rusqlite::Connection::open(path)?;
     configure_sqlite(&conn)?;
     rusqlite::vtab::array::load_module(&conn)?;
-    Ok(WalletDb::from_connection(
-        conn,
-        params,
-        SystemClock,
-        UnwrapErr(SysRng),
-    ))
+    let mut db = WalletDb::from_connection(conn, params, SystemClock, UnwrapErr(SysRng));
+    db.set_handle_modes(WalletHandleModes {
+        status: TransactionStatusMode::Public,
+        transparent_ledger: TransparentLedgerMode::Public,
+        enhancement: EnhancementMode::Standard,
+    });
+    Ok(db)
 }
 
 #[cfg(test)]

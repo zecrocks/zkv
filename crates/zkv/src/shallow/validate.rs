@@ -524,7 +524,7 @@ mod tests {
     #[test]
     fn non_root_signer_is_unverified_and_never_wins() {
         let (receiver, root, root_sk) = fixture();
-        let other_sk = secp256k1::SecretKey::from_slice(&[7u8; 32]).expect("sk");
+        let other_sk = secp256k1::SecretKey::from_secret_bytes([7u8; 32]).expect("sk");
         let hits = vec![
             hit(
                 900,
@@ -558,7 +558,7 @@ mod tests {
     #[test]
     fn extra_signers_are_accepted() {
         let (receiver, root, _) = fixture();
-        let other_sk = secp256k1::SecretKey::from_slice(&[7u8; 32]).expect("sk");
+        let other_sk = secp256k1::SecretKey::from_secret_bytes([7u8; 32]).expect("sk");
         let other_id = pubkey_bech32(&crate::protocol::pubkey_of(&other_sk));
         let extra: BTreeSet<String> = [other_id].into_iter().collect();
         let hits = vec![hit(
@@ -652,7 +652,7 @@ mod tests {
     #[test]
     fn init_predicate_accepts_root_and_rejects_others() {
         let (receiver, root, root_sk) = fixture();
-        let other_sk = secp256k1::SecretKey::from_slice(&[7u8; 32]).expect("sk");
+        let other_sk = secp256k1::SecretKey::from_secret_bytes([7u8; 32]).expect("sk");
         let hits = vec![
             hit(
                 900,

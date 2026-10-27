@@ -54,10 +54,12 @@ const REGTEST_NU6_2_HEIGHT: u32 = 4;
 pub const REGTEST_NU6_3_HEIGHT: u32 = 8;
 
 /// The fixed regtest chain parameters, as a [`LocalNetwork`].
-// `zcash_unstable` is a librustzcash RUSTFLAGS cfg (nu7/zfuture). We don't set
-// it, but the gated fields keep this literal valid if someone builds with
-// those NUs enabled.
-#[allow(unexpected_cfgs)]
+///
+/// NU7 is not scheduled on regtest. The protocol crates carry it
+/// unconditionally (mainnet and testnet heights included), but the harness's
+/// zebra and devtool funder run an NU6.3 chain, and the wallet engine leaves
+/// NU7 off regtest unless `ZECD_REGTEST_NU7_HEIGHT` asks for it, which
+/// `engine::config` refuses for that reason.
 fn regtest_activation() -> LocalNetwork {
     let h = Some(BlockHeight::from_u32(REGTEST_GENESIS_UPGRADES));
     let nu62 = Some(BlockHeight::from_u32(REGTEST_NU6_2_HEIGHT));
@@ -73,10 +75,7 @@ fn regtest_activation() -> LocalNetwork {
         nu6_1: nu62,
         nu6_2: nu62,
         nu6_3: nu63,
-        #[cfg(zcash_unstable = "nu7")]
-        nu7: nu63,
-        #[cfg(zcash_unstable = "zfuture")]
-        z_future: nu63,
+        nu7: None,
     }
 }
 

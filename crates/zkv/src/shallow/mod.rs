@@ -869,7 +869,7 @@ mod tests {
     #[tokio::test]
     async fn verify_init_skips_a_forged_init() {
         let (receiver, root, root_sk) = fixture();
-        let other_sk = secp256k1::SecretKey::from_slice(&[7u8; 32]).expect("sk");
+        let other_sk = secp256k1::SecretKey::from_secret_bytes([7u8; 32]).expect("sk");
         let (mut source, _) = MockSource::new(1_000);
         source.push(
             101,

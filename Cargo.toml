@@ -87,35 +87,43 @@ axum = { version = "0.7", default-features = false, features = ["tokio", "http1"
 #
 # Two pinning rules, both inherited from zakura-core/wallet-libraries:
 #
-# - The crypto family is pinned `=1.0.0` because the published wallet layer
-#   (`0.1.0-rc4`) pins it that way itself. `zakura-core/common` has since
-#   published 1.1.0 and 1.2.0, but the wallet layer still requires `=1.0.0` on
-#   every crypto crate it uses, so taking a newer family waits on a wallet-layer
-#   release; relaxing the requirement here alone changes nothing.
-# - The crates the forks still take from crates.io stay on crates.io here too
-#   (`zcash_protocol`, `zcash_address`, `zcash_transparent`,
-#   `zcash_note_encryption`, `zip32`, `zip321`), at requirements compatible with
-#   the forks', so exactly one copy of each enters the graph. Their types cross
-#   the fork boundary, so a divergent pin surfaces as a type error naming two
-#   identical-looking paths.
+# - The crypto family is on 4.0 and moves in lockstep. The 1.0 family was
+#   pinned `=1.0.0` because the rc4 wallet layer pinned it that way; the rc9.3
+#   wallet layer asks for the family with caret requirements (`^4.0.0`), so it
+#   resolves to one version across the graph and every member here asks for
+#   `4.0`. Bump the family and the wallet layer together, following what
+#   zakura-core/wallet-libraries requires at the release moved to.
+# - From the 2.x family the forks also cover the protocol-level crates the 1.0
+#   family still took from crates.io (`zcash_protocol`, `zcash_address`,
+#   `zcash_transparent`, `zip321`, and from 3.0 `zcash_note_encryption`), so
+#   those are `zakura-*` here too. What still comes from crates.io (`zip32`,
+#   `secp256k1`) stays there at the forks' requirements, so exactly one copy of
+#   each enters the graph: their types cross the fork boundary (zkv's signing
+#   key is derived through `transparent`, which is why `secp256k1` moved to
+#   0.33 with the 4.0 family), and a divergent pin surfaces as a type error
+#   naming two identical-looking paths.
 #
 # IMPORTANT: bump this set only in lockstep with zecd's pins, never alone. MSRV
-# is 1.91, the floor every `zakura-*` crate declares. Ironwood (NU6.3 / V6) is
-# carried by the forked line exactly as the published one carried it, mainnet
-# activation height 3_428_143 included; the forks' sources are the upstream
-# `zcash_client_sqlite 0.22` / `orchard 0.15` / `zcash_primitives 0.30` trees
-# rewired onto the forked crypto, so the API is the one zkv was already built
-# against.
-transparent = { package = "zcash_transparent", version = "0.10" }
-zcash_address = "0.13"
-zcash_note_encryption = "0.4.2"
-zcash_client_backend = { package = "zakura-client-backend", version = "0.1.0-rc4", features = ["lightwalletd-tonic-tls-webpki-roots", "orchard", "pczt"] }
-zcash_client_sqlite = { package = "zakura-client-sqlite", version = "0.1.0-rc4", features = ["unstable", "orchard", "serde"] }
-zcash_keys = { package = "zakura-keys", version = "=1.0.0", features = ["orchard", "unstable"] }
-zcash_primitives = { package = "zakura-primitives", version = "=1.0.0" }
-zcash_protocol = { version = "0.10.4", features = ["local-consensus"] }
+# is 1.97, the floor every `zakura-*` crate of the 4.0 family declares.
+# Ironwood (NU6.3 / V6) is carried by the forked line exactly as the published
+# one carried it, mainnet activation height 3_428_143 included, and the 4.0
+# family adds NU7 (mainnet 3_543_405, testnet 4_465_026; transactions stay V6).
+# The forks' sources are the upstream `zcash_client_sqlite 0.22` /
+# `orchard 0.15` / `zcash_primitives 0.30` trees rewired onto the forked
+# crypto, so the API is the one zkv was already built against, with two
+# exceptions: a `WalletDb` handle must name its request-routing modes before
+# balance reads answer (`data::open_wallet_conn`), and pre-NU6.3 shielded
+# sends are gone (proving under the older Orchard circuits was removed).
+transparent = { package = "zakura-transparent", version = "4.0" }
+zcash_address = { package = "zakura-address", version = "4.0" }
+zcash_note_encryption = { package = "zakura-note-encryption", version = "4.0" }
+zcash_client_backend = { package = "zakura-client-backend", version = "0.1.0-rc9.3", features = ["lightwalletd-tonic-tls-webpki-roots", "orchard", "pczt"] }
+zcash_client_sqlite = { package = "zakura-client-sqlite", version = "0.1.0-rc9.3", features = ["unstable", "orchard", "serde"] }
+zcash_keys = { package = "zakura-keys", version = "4.0", features = ["orchard", "unstable"] }
+zcash_primitives = { package = "zakura-primitives", version = "4.0" }
+zcash_protocol = { package = "zakura-protocol", version = "4.0", features = ["local-consensus"] }
 zip32 = "0.2"
-zip321 = "0.9"
+zip321 = { package = "zakura-zip321", version = "4.0" }
 
 # The wallet engine. zecd is a Zcash wallet server that ships an embeddable
 # node (`zecd::node::NodeBuilder` / `Node::call`) over this exact Zcash set, so
@@ -148,31 +156,35 @@ zip321 = "0.9"
 # `lock::{is_datadir_locked, datadir_lock_path}` (so a held datadir is a typed
 # error rather than a message match).
 #
-# WHICH ZECD. The 0.8.0 line (the port was first built on the released 0.7.0):
-# ChainHub (one shared upstream connection per endpoint), the multi-wallet
-# fleet, SOCKS5 for the node's own dialing, the h2 load-shed fix
-# (upstream #237 / #238), the Zakura Common switch (#244) that the Zcash block
-# above follows, and the fleet API #270 answered (`Node::wallet_location`,
-# per-member `imported`/`import_error`, a public `fleet::write_manifest`).
+# WHICH ZECD. The 0.9.0 line: NU7 on mainnet and testnet, on the Zakura
+# Common 4.0 crates (the 0.8.0 line before it brought ChainHub, the multi-wallet
+# fleet, SOCKS5 for the node's own dialing, the h2 load-shed fix, the Zakura
+# switch and the fleet API #270 answered). NU7 activates on mainnet at
+# 3_543_405, and from that block 0.8.x builds transactions upgraded nodes
+# reject, so every zkv that writes on mainnet needs this line.
 #
-# `0.8.x` is the released line, from crates.io, carrying the same Zakura pins
-# zkv does (`zakura-*`, the crypto family `=1.0.0`, the wallet layer
-# `0.1.0-rc4`, `rand 0.10`, MSRV 1.91), so no git source is involved anywhere
-# in the graph. The port was built against `0.8.0-rc2`, the first release of
-# this line that carried the forks and the gated fleet, and moved to the
-# release once it shipped: no zkv source changed on the way.
+# `0.9.x` is the released line, from crates.io, carrying the same Zakura pins
+# zkv does (`zakura-*` 4.0, the wallet layer `0.1.0-rc9.3`, `rand 0.10`, MSRV
+# 1.97), so no git source is involved anywhere in the graph. The lockfile holds
+# the wallet layer at exactly rc9.3, the version zecd 0.9.0 was released and
+# tested against, although the caret requirement would admit a later rc.
 #
-# `0.8.1` fixes spending a legacy Orchard-pool note after NU6.3: the PCZT send
-# path proved it with the NU6.2 circuit's key, which the prover refuses
-# (`Prover(ProofFailed(InvalidInstances))`). Databases carried over from zkv
-# v0.1.0 hold such notes, so v0.2.0-rc1 could not send or write from them.
+# Three behaviour changes reach zkv through the node. The wallet database
+# migrates on first open and an older zkv cannot open the result (a downgrade is
+# a rescan). The wallet's own change becomes spendable at its 4th confirmation
+# under the default `trusted_confirmations = 3`, not its 3rd. And a send while
+# the wallet is more than 100 blocks behind the tip fails at once
+# (`[spend] max_send_catchup_blocks`) instead of scanning while the caller
+# waits. Every write syncs first, so only a `--no-sync` write on a lagging
+# database meets it, and it now gets an error naming the lag rather than a
+# silent catch-up scan.
 #
 # Pin the exact version while the fleet's manifest format and RPCs carry no
-# compatibility guarantee: `=0.8.1`, so nothing in an experimental upstream
+# compatibility guarantee: `=0.9.0`, so nothing in an experimental upstream
 # surface moves under zkv unnoticed. Move it deliberately and re-run the whole
 # gate; `crates/zkv/src/engine/config.rs`'s canaries are what say where an
 # upstream default changed.
-zecd = { version = "=0.8.1", default-features = false }
+zecd = { version = "=0.9.0", default-features = false }
 
 # NOTE: there is deliberately no [patch.crates-io] section any more.
 #

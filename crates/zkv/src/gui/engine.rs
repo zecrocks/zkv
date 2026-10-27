@@ -2698,10 +2698,10 @@ mod tests {
         // canonicalization; the owner just needs to be present. Identities are
         // the canonical `zkvid1…` form.
         let owner_key = pubkey_bech32(&pubkey_of(
-            &secp256k1::SecretKey::from_slice(&[3u8; 32]).unwrap(),
+            &secp256k1::SecretKey::from_secret_bytes([3u8; 32]).unwrap(),
         ));
         let writer_key = pubkey_bech32(&pubkey_of(
-            &secp256k1::SecretKey::from_slice(&[7u8; 32]).unwrap(),
+            &secp256k1::SecretKey::from_secret_bytes([7u8; 32]).unwrap(),
         ));
 
         let mut auth = AuthRegistry::default();
