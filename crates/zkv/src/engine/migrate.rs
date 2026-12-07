@@ -42,7 +42,7 @@ use zcash_keys::keys::UnifiedSpendingKey;
 use zip32::AccountId;
 
 use crate::config::{Role, WalletConfig};
-use crate::data::open_wallet_db;
+use crate::data::{open_wallet_db, open_wallet_db_unmigrated};
 use crate::internal::protocol::parse_zkv_addr;
 
 use super::EngineError;
@@ -143,10 +143,15 @@ fn wallet_db_path(cfg: &WalletConfig) -> Option<std::path::PathBuf> {
 
 /// The ZIP-32 account index of the account in this database's wallet DB, if
 /// there is one to read. `None` covers every "not available" case (no
-/// database yet, no account yet, an imported account with no derivation path),
-/// since all of them mean the same thing here: fall back to account zero.
+/// database yet, no account yet, an imported account with no derivation path,
+/// a schema this build cannot query), since all of them mean the same thing
+/// here: fall back to account zero.
+///
+/// Opened without migrating: adoption must leave `data.sqlite` as it found it,
+/// or a database it adopted would stop opening on the zkv build that wrote it
+/// (the wallet layer's migrations are one-way).
 fn account_index_in_db(cfg: &WalletConfig) -> Option<AccountId> {
-    let db = open_wallet_db(wallet_db_path(cfg)?, cfg.network).ok()?;
+    let db = open_wallet_db_unmigrated(wallet_db_path(cfg)?, cfg.network).ok()?;
     let id = crate::internal::account::select_account(&db, cfg, "").ok()?;
     let account = db.get_account(id).ok()??;
     account.source().key_derivation().map(|d| d.account_index())
@@ -154,11 +159,26 @@ fn account_index_in_db(cfg: &WalletConfig) -> Option<AccountId> {
 
 /// The encoded viewing key of the account in this database's wallet DB, if
 /// there is one to read.
+///
+/// Read without migrating first, for the reason [`account_index_in_db`] gives.
+/// Only if that fails is the database migrated and read again: this is the
+/// last way to identify a watch-only database that never recorded its
+/// address, and failing adoption outright would strand it, where migrating
+/// costs only the ability to open it on an older build.
 fn ufvk_in_db(cfg: &WalletConfig) -> Option<String> {
-    let db = open_wallet_db(wallet_db_path(cfg)?, cfg.network).ok()?;
-    let id = crate::internal::account::select_account(&db, cfg, "").ok()?;
-    let account = db.get_account(id).ok()??;
-    Some(account.ufvk()?.encode(&cfg.network))
+    let path = wallet_db_path(cfg)?;
+    let read = |migrate: bool| -> Option<String> {
+        let db = if migrate {
+            open_wallet_db(&path, cfg.network)
+        } else {
+            open_wallet_db_unmigrated(&path, cfg.network)
+        }
+        .ok()?;
+        let id = crate::internal::account::select_account(&db, cfg, "").ok()?;
+        let account = db.get_account(id).ok()??;
+        Some(account.ufvk()?.encode(&cfg.network))
+    };
+    read(false).or_else(|| read(true))
 }
 
 #[cfg(test)]

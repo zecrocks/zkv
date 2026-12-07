@@ -29,8 +29,10 @@ use zcash_client_backend::data_api::{
     transparent_ledger::TransparentLedgerMode,
 };
 use zcash_client_sqlite::{
-    chain::init::init_blockmeta_db, util::SystemClock, wallet::init::init_wallet_db, FsBlockDb,
-    WalletDb, WalletHandleModes,
+    chain::init::init_blockmeta_db,
+    util::SystemClock,
+    wallet::init::{init_wallet_db, WalletMigrationError},
+    FsBlockDb, WalletDb, WalletHandleModes,
 };
 use zcash_protocol::consensus::Parameters;
 
@@ -584,8 +586,64 @@ pub fn open_wallet_db<P: Parameters + 'static>(
 ) -> anyhow::Result<WalletDb<rusqlite::Connection, P, SystemClock, UnwrapErr<SysRng>>> {
     let path = path.as_ref();
     let mut db_data = open_wallet_conn(path, params)?;
-    init_wallet_db(&mut db_data, None)?;
+    init_wallet_db(&mut db_data, None).map_err(|e| with_rebuild_hint(e.into()))?;
     Ok(db_data)
+}
+
+/// Whether `err` is the wallet layer refusing a database whose recorded schema
+/// migrations it does not know.
+///
+/// The wallet layer refuses such a database outright rather than guessing at a
+/// schema it cannot account for. The case zkv meets is a database first
+/// created by zkv v0.1.0, which ran on crates.io librustzcash
+/// (`zcash_client_sqlite` 0.22.0): that line records five migrations the
+/// Zakura fork this build is on never carried. Matched by type through the
+/// error's source chain, so it holds whether the refusal came from zkv's own
+/// open or from the wallet engine's.
+pub(crate) fn is_unknown_wallet_schema(err: &anyhow::Error) -> bool {
+    err.chain().any(|e| {
+        matches!(
+            e.downcast_ref::<WalletMigrationError>(),
+            Some(WalletMigrationError::UnknownMigrations(_))
+        )
+    })
+}
+
+/// Name the remedy on an [`is_unknown_wallet_schema`] refusal; any other error
+/// passes through unchanged.
+///
+/// There is no repair: the wallet database is a cache of what `keys.toml` and
+/// the chain hold, so the remedy is to rebuild it, which `zkv sync --rebuild`
+/// does without opening the old file first.
+pub(crate) fn with_rebuild_hint(err: anyhow::Error) -> anyhow::Error {
+    if is_unknown_wallet_schema(&err) {
+        err.context(
+            "this database's wallet cache was written by a zkv build on a different wallet \
+             library (zkv v0.1.0 is one), and this build cannot open it. The keys are intact: \
+             run `zkv sync --rebuild` to rebuild the cache from keys.toml and rescan from the \
+             birthday",
+        )
+    } else {
+        err
+    }
+}
+
+/// Open an existing wallet `data.sqlite` **without** applying pending schema
+/// migrations, for a caller that only peeks and must leave the file exactly as
+/// it found it.
+///
+/// The wallet layer's migrations are one-way: once applied, a build on an
+/// older `zcash_client_sqlite` refuses the database as "written by a newer or
+/// incompatible build". Adoption (`engine::migrate`) promises to leave the
+/// wallet database untouched, so that a database it adopted still opens on the
+/// zkv build that wrote it, and it reads the account through this. Queries
+/// against a schema older than this build's can fail; such a caller has to
+/// treat a failure as "not available" rather than as an error.
+pub(crate) fn open_wallet_db_unmigrated<P: Parameters + 'static>(
+    path: impl AsRef<Path>,
+    params: P,
+) -> anyhow::Result<WalletDb<rusqlite::Connection, P, SystemClock, UnwrapErr<SysRng>>> {
+    open_wallet_conn(path, params)
 }
 
 /// Apply the SQLite pragmas zkv relies on for concurrent access to a
@@ -914,5 +972,56 @@ mod engine_layout_tests {
         std::fs::create_dir_all(dir.path().join(ENGINE_COIN_DIR).join(ENGINE_STORAGE_DIR)).unwrap();
         std::fs::write(dir.path().join(DATA_DB), b"").unwrap();
         assert_eq!(engine_dir_in(dir.path()).unwrap(), dir.path());
+    }
+}
+
+#[cfg(test)]
+mod wallet_schema_tests {
+    use super::*;
+    use crate::network::Network;
+
+    /// A wallet database carrying a migration this build does not know is
+    /// refused, recognised by type, and the refusal names the remedy. The
+    /// foreign row stands in for the five upstream-only migrations a zkv v0.1.0
+    /// database records.
+    #[test]
+    fn an_unknown_wallet_schema_is_refused_with_the_rebuild_remedy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DATA_DB);
+        drop(open_wallet_db(&path, Network::Test).expect("a fresh database migrates"));
+
+        // Reopening a current database is the no-op it should be.
+        drop(open_wallet_db(&path, Network::Test).expect("a current database reopens"));
+
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO schemer_migrations (id) VALUES (?1)",
+            [uuid::Uuid::new_v4().as_bytes().to_vec()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let err = open_wallet_db(&path, Network::Test)
+            .err()
+            .expect("a database with an unknown migration is refused");
+        assert!(
+            is_unknown_wallet_schema(&err),
+            "recognised by type: {err:#}"
+        );
+        assert!(
+            format!("{err:#}").contains("zkv sync --rebuild"),
+            "the refusal names the remedy: {err:#}",
+        );
+
+        // Peeking without migrating still opens it, which is what lets
+        // adoption leave such a database alone.
+        assert!(open_wallet_db_unmigrated(&path, Network::Test).is_ok());
+    }
+
+    #[test]
+    fn other_errors_pass_through_without_the_hint() {
+        let err = with_rebuild_hint(anyhow::anyhow!("disk on fire"));
+        assert!(!is_unknown_wallet_schema(&err));
+        assert_eq!(format!("{err:#}"), "disk on fire");
     }
 }

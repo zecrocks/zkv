@@ -110,11 +110,17 @@ impl Engine {
                 // remedy; what they cannot name is which zkv database, since
                 // from its side every one of ours is the wallet called
                 // `default`. So add that and pass the rest through intact.
+                //
+                // A wallet database the wallet layer refuses for its schema is
+                // the one refusal zecd cannot name a remedy for, because the
+                // remedy is zkv's (`zkv sync --rebuild`), so that gets a hint.
                 Err(e) => {
-                    return Err(EngineError::Other(e.context(format!(
-                        "starting the wallet engine for database '{}'",
-                        self.db_name,
-                    ))))
+                    return Err(EngineError::Other(crate::data::with_rebuild_hint(
+                        e.context(format!(
+                            "starting the wallet engine for database '{}'",
+                            self.db_name,
+                        )),
+                    )))
                 }
             }
         }

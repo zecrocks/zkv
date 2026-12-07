@@ -33,6 +33,18 @@ ignore = [
     # P-256 arithmetic. zecd accepts the same advisory on the same reasoning.
     # Drop this once age moves to p256 0.14.
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 timing leaks: reached only via age's P-256 recipients, which neither zkv nor zecd uses; no age release on a fixed version yet" },
+    # Bundled SQLite before 3.54.0 can read a `-wal` frame with a page size that
+    # disagrees with the database's. Exploiting it needs a crafted database and
+    # `-wal` pair; zkv opens only the wallet and sidecar databases it creates
+    # under its own data directory. The fix is rusqlite 0.41, which the wallet
+    # crates do not allow yet. zecd accepts the same advisory.
+    { id = "RUSTSEC-2026-0459", reason = "SQLite WAL page-size disclosure: needs a crafted db + -wal pair, and zkv opens only files it creates in its data dir; fix blocked on the wallet crates' rusqlite" },
+    # curve25519-dalek's AVX-512 backend can return a wrong scalar
+    # multiplication on an attacker-chosen point. On the 4.1 line that backend
+    # exists only on a nightly toolchain with runtime AVX-512 detection, and
+    # zkv builds on stable (rust-toolchain.toml and every release target);
+    # the serial and AVX2 backends are unaffected. No fixed 4.x release exists.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend: nightly-only on 4.1, never compiled by the stable toolchain zkv builds with; no fixed 4.x release yet" },
 ]
 
 [licenses]

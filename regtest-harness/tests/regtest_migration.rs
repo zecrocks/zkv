@@ -1,21 +1,29 @@
-//! Upgrading a database in place: a zkv release that predates the wallet
-//! engine lays one down against a live chain, and the build under test adopts
-//! it and must read back exactly what was written.
+//! Upgrading a database: a zkv release that predates the wallet engine lays one
+//! down against a live chain, and the build under test adopts it and must read
+//! back exactly what was written.
 //!
 //! This is the test that says an upgrade is safe. Adoption is meant to be a
 //! one-field change to `keys.toml`, moving no wallet data and deleting
-//! nothing, so the bar is strict: after adopting, every read returns
-//! byte-identical output to what the old binary produced, including the
-//! signed history and the role registry, and the snapshot the old binary
-//! promoted is still there rather than silently rebuilt.
+//! nothing, so the bar is strict: after adopting, the old binary still reads
+//! the database, and once the build under test reads it, every read returns
+//! byte-identical output to what the old binary produced.
+//!
+//! The pre-engine release ran on crates.io librustzcash (`zcash_client_sqlite`
+//! 0.22.0), and its wallet database records five migrations the Zakura fork
+//! never carried. The fork's wallet layer refuses such a database outright
+//! (from the 0.9.0 wallet engine on; 0.8.x ignored the unknown rows), so the
+//! build under test cannot read it in place. That is an accepted break, and
+//! this test pins its shape: the refusal names the remedy, `zkv sync
+//! --rebuild` rebuilds the wallet cache from `keys.toml` and the chain, and
+//! after it every read agrees with the old binary's.
 //!
 //! It also pins where the upgrade stops being reversible, which is **not** at
-//! adoption. Adoption is offline and additive, and an old binary still reads
-//! the database afterwards. The one-way step is the first time a node runs:
-//! zecd relocates librustzcash's files into `<db>/zec/lrz/` at startup,
-//! unconditionally, and a pre-engine binary cannot find them there. The test
-//! asserts both halves in order, so the boundary is a decision rather than a
-//! surprise.
+//! adoption. Adoption is offline and additive (it reads the wallet database
+//! without migrating it), and an old binary still reads the database
+//! afterwards. The one-way step is the rebuild and the node's first start:
+//! the rebuilt cache is the new wallet layer's, and the node relocates it into
+//! `<db>/zec/lrz/`, where a pre-engine binary cannot find it. The test asserts
+//! both halves in order, so the boundary is a decision rather than a surprise.
 //!
 //! Needs both binaries. `ZKV_OLD_BIN` is the pre-engine release (CI builds it
 //! from a pinned ref); `ZKV_BIN` is the build under test. Skips cleanly
@@ -136,18 +144,44 @@ async fn a_pre_engine_database_is_adopted_in_place() {
     assert_eq!(old.address(DB).expect("address"), address_before);
     assert_eq!(old.history_json(DB, 0).expect("history"), history_before);
 
+    // The build under test cannot read the old wallet cache in place: its
+    // wallet layer refuses the migrations it never carried. The refusal has to
+    // say what to do, since nothing about the database is actually lost.
+    let refused = new
+        .run_local(Some(DB), &["address"])
+        .expect("run zkv address");
+    assert!(
+        !refused.status_ok,
+        "a pre-engine wallet cache is refused, not misread",
+    );
+    assert!(
+        refused.stderr.contains("zkv sync --rebuild"),
+        "the refusal names the remedy:\n{}",
+        refused.stderr,
+    );
+    assert!(
+        refused.stderr.contains("unknown migrations"),
+        "and the wallet layer's reason survives under it:\n{}",
+        refused.stderr,
+    );
+
+    // The remedy: delete the cache and rebuild it from `keys.toml`, then
+    // rescan. It deletes before it opens anything, which is what lets it work
+    // on a cache nothing in this build can open.
+    new.ok_online(Some(DB), &["sync", "--rebuild"])
+        .expect("zkv sync --rebuild");
+
     // Every read on the new binary agrees with what the old one reported.
-    // `address` is offline; `keys` and `history` sync, which is what brings a
-    // node up for the first time on this database.
+    // `address` is offline; `keys` and `history` sync.
     assert_eq!(new.address(DB).expect("address"), address_before);
     assert_eq!(new.keys(DB, "*", 0).expect("keys"), keys_before);
     assert_eq!(new.history_json(DB, 0).expect("history"), history_before);
 
-    // Starting a node is the one-way step, and it is worth pinning rather
-    // than discovering. zecd relocates librustzcash's files to `<db>/zec/lrz/`
-    // on its first start, unconditionally and under its own datadir lock, so
-    // from here on a pre-engine binary looks at the database root and finds
-    // nothing there.
+    // Past here the downgrade is gone, and it is worth pinning rather than
+    // discovering. The rebuilt cache is the new wallet layer's, and zecd
+    // relocates librustzcash's files to `<db>/zec/lrz/` on its first start,
+    // unconditionally and under its own datadir lock, so a pre-engine binary
+    // looks at the database root and finds nothing there.
     let engine_dir = new.data_dir().join(DB).join("zec").join("lrz");
     for file in ["data.sqlite", "blockmeta.sqlite"] {
         assert!(
