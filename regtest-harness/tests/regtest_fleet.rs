@@ -40,7 +40,7 @@
 //!  6. `remove` takes the manifest with it.
 //!  7. a hand-torn manifest is reported, and `fleet rebuild` repairs it.
 //!
-//! Skips cleanly unless `ZEBRAD_BIN`, `LIGHTWALLETD_BIN` and `DEVTOOL_BIN` are
+//! Skips cleanly unless `ZEBRAD_BIN`, `LIGHTWALLETD_BIN` and `ZKV_FUNDER_BIN` are
 //! all set (see README.md).
 
 use std::time::Duration;
@@ -76,20 +76,20 @@ const WRITES_B: &[(&str, &str)] = &[("gamma", "three")];
 
 #[tokio::test]
 async fn regtest_fleet_shared_scan() {
-    let (Some(zebrad_bin), Some(lwd_bin), Some(devtool_bin)) = (
+    let (Some(zebrad_bin), Some(lwd_bin), Some(funder_bin)) = (
         resolve_bin("ZEBRAD_BIN"),
         resolve_bin("LIGHTWALLETD_BIN"),
-        resolve_bin("DEVTOOL_BIN"),
+        resolve_bin("ZKV_FUNDER_BIN"),
     ) else {
         eprintln!(
-            "SKIP regtest_fleet_shared_scan: set ZEBRAD_BIN, LIGHTWALLETD_BIN and DEVTOOL_BIN \
+            "SKIP regtest_fleet_shared_scan: set ZEBRAD_BIN, LIGHTWALLETD_BIN and ZKV_FUNDER_BIN \
              to run the funded e2e (see README.md). The harness still compiled and linked."
         );
         return;
     };
 
     // ---- Phase 1: a funded, initialized database with writes to read --------
-    let stack = FundedStack::up(&zebrad_bin, &lwd_bin, &devtool_bin)
+    let stack = FundedStack::up(&zebrad_bin, &lwd_bin, &funder_bin)
         .await
         .expect("bring up a funded regtest stack");
     let FundedStack { zebrad, lwd, .. } = &stack;

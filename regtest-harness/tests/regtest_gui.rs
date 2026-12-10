@@ -17,7 +17,7 @@
 //! and **CLI-vs-GUI lock contention** in the direction that can be made
 //! deterministic.
 //!
-//! Skips cleanly unless `ZEBRAD_BIN`, `LIGHTWALLETD_BIN` and `DEVTOOL_BIN` are
+//! Skips cleanly unless `ZEBRAD_BIN`, `LIGHTWALLETD_BIN` and `ZKV_FUNDER_BIN` are
 //! set, or if the `zkv` under test was built without the `gui` feature (the
 //! lean CLI build has no `gui-browser` subcommand).
 
@@ -45,19 +45,19 @@ const LOCK_PROBES: u32 = 3;
 
 #[tokio::test]
 async fn the_gui_drives_a_real_database() {
-    let (Some(zebrad_bin), Some(lwd_bin), Some(devtool_bin)) = (
+    let (Some(zebrad_bin), Some(lwd_bin), Some(funder_bin)) = (
         resolve_bin("ZEBRAD_BIN"),
         resolve_bin("LIGHTWALLETD_BIN"),
-        resolve_bin("DEVTOOL_BIN"),
+        resolve_bin("ZKV_FUNDER_BIN"),
     ) else {
         eprintln!(
             "SKIP the_gui_drives_a_real_database: set ZEBRAD_BIN, LIGHTWALLETD_BIN and \
-             DEVTOOL_BIN (see README.md). The harness still compiled and linked."
+             ZKV_FUNDER_BIN (see README.md). The harness still compiled and linked."
         );
         return;
     };
 
-    let stack = FundedStack::up(&zebrad_bin, &lwd_bin, &devtool_bin)
+    let stack = FundedStack::up(&zebrad_bin, &lwd_bin, &funder_bin)
         .await
         .expect("bring up a funded regtest stack");
     let zkv = Zkv::new(stack.lwd.grpc_port).expect("set up zkv home");

@@ -40,9 +40,9 @@ sees it. It commits its **own `Cargo.lock`**; build with `--locked`.
   refusal, `list`, and the non-interactive resume path. Needs only
   zebrad + lightwalletd.
 - `tests/regtest_kv.rs`: the funded lifecycle, the load-bearing protocol e2e:
-  1. Fund a `zcash-devtool` wallet by mining its transparent coinbase, mature
-     it (100 blocks, via a miner-swap restart), shield to Orchard.
-  2. `zkv init` (create), fund the wallet's UA from the devtool wallet, then
+  1. Fund the funder (a released `zecd`) by mining its transparent coinbase,
+     mature it (100 blocks), shield it with `z_shieldcoinbase`.
+  2. `zkv init` (create), fund the wallet's UA from the funder, then
      the `zkv init` resume path broadcasts INIT and waits for confirmation
      while the harness mines.
   3. Data ops on chain: SET (create), SET (overwrite; the second write must
@@ -73,7 +73,7 @@ sees it. It commits its **own `Cargo.lock`**; build with `--locked`.
   comes gives up inside a two-sided time bound saying the database is in
   use; the database survives a SIGKILLed holder. Unfunded (the lock holder
   is `zkv init` on an unfunded database, whose poll loop holds one engine
-  for its whole timeout), so it needs no `$DEVTOOL_BIN`.
+  for its whole timeout), so it needs no `$ZKV_FUNDER_BIN`.
 - `tests/regtest_gui.rs`: the GUI browser transport against a live chain.
   Spawns the real `zkv gui-browser`, scrapes its session token out of
   `index.html` exactly as the frontend does, and drives `/api/*`. Covers the
@@ -95,32 +95,45 @@ can only simulate.
 
 **Adding a test:** prefer a new phase on `regtest_kv.rs` when the work needs
 a funded, INITed database - that stack is already up, so the marginal cost
-is the mining your writes need rather than another three-minute funding
-dance. `FundedStack::up` is there for when a genuinely separate binary is
+is the mining your writes need rather than another funding bring-up. `FundedStack::up` is there for when a genuinely separate binary is
 warranted. Either way, a new binary **must** be added to the `tests` list in
 `.github/workflows/regtest.yml`: it enumerates `--test` targets explicitly,
 so one that is not listed silently never runs.
 
-## Funding Orchard on regtest
+## Funding on regtest
 
-Regtest can't mine a coinbase straight into an Orchard note that a shielded
-wallet would scan, so the funded test funds zkv the way the protocol allows,
-using [`zcash-devtool`](https://github.com/zecrocks/zcash-devtool)
-(regtest-enabled) as a funding wallet (`$DEVTOOL_BIN`):
+Regtest can't mine a coinbase straight into a shielded note that a wallet
+would scan, so the funded tests fund zkv the way the protocol allows, with a
+**released `zecd` daemon** as the funding wallet (`$ZKV_FUNDER_BIN`). This is
+the funder model zecd's own regtest tier uses: the daemon talks straight to
+zebrad's JSON-RPC (no lightwalletd) and the harness drives it over its
+Bitcoin-Core-style JSON-RPC (`Funder` in `src/lib.rs`).
 
-1. Mine a **transparent** coinbase to the funder's address (zebra's
-   `[mining] miner_address`).
-2. Mine past **coinbase maturity** (100 blocks).
-3. `devtool wallet shield`: shield the matured coinbase into **Orchard**.
-4. `devtool wallet send`: send TAZ to the zkv wallet's `uregtest1...` funding
-   UA; mine to spendability (external receives confirm at the untrusted
-   ZIP-315 depth, 10 blocks).
+1. Derive the funder's transparent address offline (`zecd derive-address`)
+   and start zebra mining to it, so the funder owns every coinbase from
+   genesis. No miner-swap restart.
+2. Mine past **coinbase maturity** (100 blocks), then `zecd init --restore`
+   (birthday 2) and start the daemon. The harness checks the daemon's first
+   issued address against the offline derivation.
+3. `z_shieldcoinbase`: sweep the matured coinbase into one shielded note,
+   mined block by block until it confirms.
+4. `z_sendmany`: pay the zkv wallet's `uregtest1...` funding UA, mine it block
+   by block until it confirms, then to spendability (external receives confirm
+   at the untrusted ZIP-315 depth, 10 blocks).
+
+The funder is a *release*, pinned by digest in `regtest.yml`, so a regression
+in the wallet engine zkv embeds cannot mask itself by being on both sides of a
+funded test. It gets the chain's NU6.3 height as `ZECD_REGTEST_NU63_HEIGHT`
+and never an NU7 height (`funder_command`); `zecd config check` vets the
+`zecd.toml` the harness writes before the daemon starts.
 
 ## Running
 
-Provide the node binaries via `$ZEBRAD_BIN` / `$LIGHTWALLETD_BIN` (any zebrad
->= 2.2.0 works; in CI they're extracted from the `zfnd/zebra` and
-`electriccoinco/lightwalletd` images) and the funder via `$DEVTOOL_BIN`.
+Provide the node binaries via `$ZEBRAD_BIN` / `$LIGHTWALLETD_BIN` (in CI
+they're extracted from the `zfnd/zebra` and pinned lightwalletd images) and the
+funder via `$ZKV_FUNDER_BIN` (a `zecd` binary; CI extracts it from the pinned
+`ghcr.io/zecrocks/zecd` image, and `cargo install zecd --version =0.9.0-rc2
+--locked` builds the same release locally).
 Without them the tests **skip**, so they still validate that the harness
 compiles and links.
 
@@ -140,11 +153,12 @@ cargo test --locked --manifest-path regtest-harness/Cargo.toml -- --nocapture --
 ZKV_BIN=$PWD/target/release/zkv \
 ZKV_BATCH_BIN=$PWD/target/release/examples/batch_write \
 ZEBRAD_BIN=/path/to/zebrad LIGHTWALLETD_BIN=/path/to/lightwalletd \
-DEVTOOL_BIN=/path/to/zcash-devtool \
+ZKV_FUNDER_BIN=/path/to/zecd \
   cargo test --locked --manifest-path regtest-harness/Cargo.toml -- --nocapture --test-threads=1
 ```
 
-Debug hooks: `ZEBRAD_STDERR=<file>` captures zebrad's logs; the `zkv init`
+Debug hooks: `ZEBRAD_STDERR=<file>` captures zebrad's logs,
+`FUNDER_STDERR=<file>` the funder daemon's; the `zkv init`
 poll loop's status lines stream to the test output (use `--nocapture`).
 
 The regtest chain's activation heights (NU5/NU6 at height 1, NU6.1/NU6.2 at

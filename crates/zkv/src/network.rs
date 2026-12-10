@@ -49,7 +49,7 @@ const REGTEST_NU6_2_HEIGHT: u32 = 4;
 /// three sides of the harness: this `LocalNetwork`, the zebrad config's
 /// `[network.testnet_parameters.activation_heights]` `"NU6.3"` key (emitted only
 /// for the Ironwood tier, since stock zebra rejects the unknown key), and the
-/// devtool funder's `--activation-heights`. Regtest is a testnet-flavored local
+/// funder's `ZECD_REGTEST_NU63_HEIGHT`. Regtest is a testnet-flavored local
 /// chain, so Ironwood is available there (see `config::ironwood_available`).
 pub const REGTEST_NU6_3_HEIGHT: u32 = 8;
 
@@ -57,7 +57,7 @@ pub const REGTEST_NU6_3_HEIGHT: u32 = 8;
 ///
 /// NU7 is not scheduled on regtest. The protocol crates carry it
 /// unconditionally (mainnet and testnet heights included), but the harness's
-/// zebra and devtool funder run an NU6.3 chain, and the wallet engine leaves
+/// zebra and zecd funder run an NU6.3 chain, and the wallet engine leaves
 /// NU7 off regtest unless `ZECD_REGTEST_NU7_HEIGHT` asks for it, which
 /// `engine::config` refuses for that reason.
 fn regtest_activation() -> LocalNetwork {

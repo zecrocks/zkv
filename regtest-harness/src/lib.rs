@@ -9,16 +9,19 @@
 //! submit flow server-side against the node's own network parameters; the
 //! harness has no zebra crate dependency and works against any zebrad release.
 //!
-//! Funding: regtest can't mine a coinbase straight into an Orchard note, so
-//! the funded test mines a transparent coinbase to a `zcash-devtool` funding
-//! wallet, lets it mature, shields it into Orchard, and sends TAZ to the zkv
-//! wallet's funding address.
+//! Funding: regtest can't mine a coinbase straight into a shielded note, so
+//! the funded tests run a second wallet as the [funder](Funder): a *released*
+//! `zecd` daemon, driven over its JSON-RPC. zebra mines a transparent coinbase
+//! to it, the funder shields the matured coinbase with `z_shieldcoinbase` and
+//! pays the zkv wallet's funding address with `z_sendmany`. It talks straight to
+//! zebrad, so funding does not go through lightwalletd.
 //!
 //! Binaries are supplied by the caller via `$ZEBRAD_BIN` / `$LIGHTWALLETD_BIN`
-//! / `$DEVTOOL_BIN` (see [`resolve_bin`]); in CI they are extracted from the
-//! official `zfnd/zebra` and `electriccoinco/lightwalletd` images. `zkv`
-//! itself is the built release binary (`$ZKV_BIN`, defaulting to the parent
-//! workspace's `target/release/zkv`).
+//! / `$ZKV_FUNDER_BIN` (see [`resolve_bin`]); in CI they are extracted from the
+//! `zfnd/zebra` image, a pinned lightwalletd image and a digest-pinned
+//! `ghcr.io/zecrocks/zecd` release image. `zkv` itself is the built release
+//! binary (`$ZKV_BIN`, defaulting to the parent workspace's
+//! `target/release/zkv`).
 //!
 //! The process-orchestration layer (zebrad/lightwalletd/funder drivers) is
 //! adapted from zecd's regtest harness, which pioneered this
@@ -60,9 +63,9 @@ pub fn resolve_bin(env_var: &str) -> Option<PathBuf> {
 const NU6_2_ACTIVATION_HEIGHT: u32 = 4;
 /// Height at which NU6.3 (Ironwood) activates on our regtest chain, emitted into
 /// zebrad's config only for the Ironwood tier (see [`nu6_3_height`]). **Must**
-/// match `zkv`'s `network::REGTEST_NU6_3_HEIGHT` and the devtool funder's
-/// `--activation-heights`, or NU6.3 consensus diverges. A few blocks after
-/// NU6.2, mirroring how NU6.2 trails NU6.
+/// match `zkv`'s `network::REGTEST_NU6_3_HEIGHT` and the funder's
+/// `ZECD_REGTEST_NU63_HEIGHT` (see [`funder_command`]), or NU6.3 consensus
+/// diverges. A few blocks after NU6.2, mirroring how NU6.2 trails NU6.
 const NU6_3_ACTIVATION_HEIGHT: u32 = 8;
 
 /// The NU6.3 (Ironwood) regtest activation height, or `None` for a pre-Ironwood
@@ -94,9 +97,6 @@ pub struct Zebrad {
     child: Child,
     /// JSON-RPC port (cookie auth disabled so lightwalletd can connect).
     pub rpc_port: u16,
-    net_port: u16,
-    bin: PathBuf,
-    config_path: PathBuf,
     _dir: tempfile::TempDir,
 }
 
@@ -160,53 +160,10 @@ impl Zebrad {
         let mut zebrad = Zebrad {
             child,
             rpc_port,
-            net_port,
-            bin: bin.to_path_buf(),
-            config_path,
             _dir: dir,
         };
         zebrad.wait_until_rpc_up().await?;
         Ok(zebrad)
-    }
-
-    /// Restart `zebrad` mining to a different address, preserving the chain
-    /// (persistent state). Used by the funded e2e to stop minting coinbases to
-    /// the funder so its existing coinbases can age past maturity while a
-    /// throwaway address mines the tail.
-    pub async fn restart_with_miner(&mut self, miner_address: &str) -> Result<()> {
-        // Clean shutdown via the regtest `stop` RPC (raises SIGINT) so zebra
-        // backs up its non-finalized state. A SIGKILL would drop the recent,
-        // not-yet-finalized blocks and reset the chain to genesis, losing the
-        // funder's coinbases.
-        let _ = self.rpc("stop", json!([])).await;
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-                _ => {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
-                    break;
-                }
-            }
-        }
-        let cache_dir = self._dir.path().join("state");
-        std::fs::write(
-            &self.config_path,
-            zebrad_toml(
-                self.net_port,
-                self.rpc_port,
-                miner_address,
-                &cache_dir.to_string_lossy(),
-            ),
-        )
-        .context("rewrite zebrad.toml for restart")?;
-        self.child = spawn_zebrad(&self.bin, &self.config_path)?;
-        self.wait_until_rpc_up().await?;
-        Ok(())
     }
 
     fn rpc_url(&self) -> String {
@@ -339,10 +296,7 @@ amount = {lockbox_amount}
 miner_address = "{miner_address}"
 
 [state]
-# Persistent (not ephemeral) so the chain survives a restart with a different
-# miner address: the funded e2e mines the funder's coinbases, then restarts
-# mining to a throwaway address to age them past coinbase maturity (see
-# Zebrad::restart_with_miner).
+# On disk rather than ephemeral, in the stack's own temp directory.
 ephemeral = false
 cache_dir = "{cache_dir}"
 
@@ -442,7 +396,7 @@ impl Drop for Lightwalletd {
     }
 }
 
-// =============================== funder (zcash-devtool) ===============================
+// =============================== funder (a released zecd) ===============================
 
 /// A valid 24-word BIP-39 test mnemonic (the canonical all-zero-entropy
 /// vector). Regtest only: it controls throwaway coinbase funds, never
@@ -451,220 +405,556 @@ const FUNDER_MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon a
 abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
 abandon abandon abandon art";
 
-/// Drives the `zcash-devtool` binary as a funding wallet. It controls zebra's
-/// coinbase (which is mined to its address), shields the matured transparent
-/// coinbase into Orchard, and sends Orchard TAZ to the zkv wallet's funding
-/// address. Resolve the binary via `$DEVTOOL_BIN`.
+/// The funder wallet's birthday. Height 2 is the lowest usable value: `zecd
+/// init --restore` anchors the wallet on the tree state at `birthday - 1`, and
+/// genesis has none.
+const FUNDER_BIRTHDAY: u32 = 2;
+
+/// The funder's environment variable for the regtest NU6.3 activation height.
+/// zkv's own wallet engine reads the same name, and `zkv` sets it itself, so
+/// the harness only ever puts it on the funder's command line (see
+/// [`funder_command`]).
+const FUNDER_NU63_HEIGHT_ENV: &str = "ZECD_REGTEST_NU63_HEIGHT";
+/// The funder's environment variable for the regtest NU7 activation height.
+/// zkv's regtest chain schedules no NU7, so this is always removed from the
+/// funder's environment.
+const FUNDER_NU7_HEIGHT_ENV: &str = "ZECD_REGTEST_NU7_HEIGHT";
+
+/// Coinbase blocks the funder gets to actually spend. zebra mines to the
+/// funder from the first block on, so what matters is how many are *mature*
+/// when it shields: `FUNDER_COINBASES + MATURITY_TAIL - COINBASE_MATURITY`
+/// (30). A regtest coinbase is worth several TAZ, far more than the tier
+/// spends.
+const FUNDER_COINBASES: u32 = 20;
+/// Zcash's transparent-coinbase maturity: a coinbase output is unspendable
+/// until this many blocks deep. `z_shieldcoinbase` skips immature UTXOs
+/// itself, so the funder may hold them.
+const COINBASE_MATURITY: u32 = 100;
+/// Blocks mined after the funder's coinbases so they clear
+/// [`COINBASE_MATURITY`], with slack.
+const MATURITY_TAIL: u32 = COINBASE_MATURITY + 10;
+/// Blocks mined after the shielding transaction confirms. The funder runs at a
+/// confirmation depth of 1 (see [`write_funder_toml`]), so this is generous.
+const SHIELD_CONFIRMATIONS: u32 = 6;
+/// How many coinbase UTXOs one `z_shieldcoinbase` sweeps. Ten coinbases are far
+/// more than the tier spends, and a small input count keeps the shielding
+/// transaction ordinary.
+const SHIELD_UTXO_LIMIT: u32 = 10;
+/// Upper bound on the blocks [`Funder::wait_until_mined`] mines waiting for a
+/// transaction.
+const MINE_UNTIL_CONFIRMED_BLOCKS: u32 = 20;
+
+/// Derive the funder's transparent address at external `index` **offline**
+/// (`zecd derive-address`): no chain, no wallet database, no daemon. That is
+/// what lets zebra mine to the funder from its first block, with no seed
+/// blocks and no miner-swap restart.
 ///
-/// Regtest can't mine a coinbase straight into an Orchard note, so this is
-/// how funds reach zkv: mine transparent coinbase -> mature (100 blocks) ->
-/// shield to Orchard -> send to zkv's funding UA.
+/// Two indices matter. **Index 0** is the miner address: account creation
+/// exposes it, so the funder's wallet credits coinbase mined there from the
+/// moment it exists. **Index 1** is what the fresh wallet's first
+/// `getnewaddress "" "transparent"` issues, which is what makes the
+/// daemon-vs-offline cross-check in [`FundedStack::up`] possible.
+pub fn derive_funder_transparent_address(bin: &Path, index: u32) -> Result<String> {
+    let out = Command::new(bin)
+        // `--conf /dev/null`: this derivation has no deployment context, so
+        // nothing but the network flag may influence it.
+        .args([
+            "--conf",
+            "/dev/null",
+            "--regtest",
+            "derive-address",
+            "--mnemonic",
+            "--address-type",
+            "transparent",
+            "--index",
+            &index.to_string(),
+        ])
+        .env("ZECD_MNEMONIC", FUNDER_MNEMONIC)
+        .stdin(Stdio::null())
+        .output()
+        .context("spawn funder derive-address")?;
+    if !out.status.success() {
+        bail!(
+            "funder derive-address failed ({}):\n{}",
+            out.status,
+            tail(&String::from_utf8_lossy(&out.stderr), 30)
+        );
+    }
+    let addr = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    anyhow::ensure!(
+        addr.starts_with("tm"),
+        "funder derive-address printed {addr:?}, not a regtest t-address"
+    );
+    Ok(addr)
+}
+
+/// A funding wallet: a released `zecd` daemon that owns the regtest chain's
+/// coinbase, driven over its Bitcoin-Core-style JSON-RPC.
+///
+/// Regtest can't mine a coinbase straight into a shielded note, so this is how
+/// funds reach zkv: zebra mines transparent coinbase to the funder's t-address,
+/// it matures (100 blocks), the funder sweeps it into a shielded note with
+/// `z_shieldcoinbase`, and then pays zkv's funding address with `z_sendmany`.
+/// The funder talks straight to zebrad's JSON-RPC, so funding needs no
+/// lightwalletd; the stack keeps one only because zkv itself reads through it.
+///
+/// The binary is `$ZKV_FUNDER_BIN`, a released `zecd`; CI extracts it from a
+/// digest-pinned `ghcr.io/zecrocks/zecd` image (see
+/// `.github/workflows/regtest.yml`). A *released* daemon, rather than the
+/// wallet engine zkv embeds, keeps the two sides of every funded test
+/// independent: a regression in the engine zkv builds on cannot mask itself by
+/// being present in both the wallet under test and the wallet paying it.
+///
+/// This is the funder model zecd's own regtest tier uses (`Funder` in its
+/// harness), ported. [`FundedStack::up`] runs the whole bring-up.
 pub struct Funder {
-    bin: PathBuf,
-    dir: tempfile::TempDir,
+    child: Child,
+    base_url: String,
+    user: String,
+    password: String,
+    http: reqwest::Client,
+    /// The wallet's own Orchard-only unified address: the `z_sendmany` source
+    /// and the `z_shieldcoinbase` destination, so its funds stay in one pool.
+    source_ua: String,
+    /// The wallet's first **issued** external transparent address (index 1).
+    taddr: String,
+    _dir: tempfile::TempDir,
+}
+
+/// The funder daemon's own endpoints and credentials.
+struct FunderConfig {
+    zebra_rpc_port: u16,
+    rpc_port: u16,
+    user: &'static str,
+    password: &'static str,
 }
 
 impl Funder {
-    /// Derive the funder's default transparent address offline (no chain, no
-    /// wallet) from its fixed mnemonic, so zebra can be told to mine its
-    /// coinbase here *before* any chain exists. Mining straight to the funder
-    /// keeps everything on one chain, so the wallet's birthday anchor stays
-    /// valid (a throwaway chain would hand the wallet a wrong note-commitment
-    /// anchor).
-    pub fn derive_transparent_address(bin: &Path) -> Result<String> {
-        let output = Command::new(bin)
-            .args([
-                "wallet",
-                "derive-address",
-                "--network",
-                "regtest",
-                "--mnemonic",
-                FUNDER_MNEMONIC,
-            ])
-            .output()
-            .context("spawn devtool derive-address")?;
-        if !output.status.success() {
-            bail!(
-                "devtool derive-address failed ({}): {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        let out = String::from_utf8_lossy(&output.stdout);
-        out.lines()
-            .find_map(|line| line.split("Transparent Address:").nth(1))
-            .map(|addr| addr.trim().to_string())
-            .ok_or_else(|| anyhow!("no Transparent Address in derive-address output:\n{out}"))
-    }
-
-    /// Initialise the funding wallet against a lightwalletd. `--birthday 2` is
-    /// the lowest height with a tree state (init fetches `GetTreeState(birthday-1)`,
-    /// which needs a real block; birthday 0/1 requests genesis and is rejected).
-    /// The funder's transparent coinbase is detected regardless of birthday.
-    pub fn init(bin: &Path, lwd_port: u16) -> Result<Funder> {
+    /// Initialise the funding wallet from [`FUNDER_MNEMONIC`] against a live
+    /// regtest chain and bring its daemon up. The chain must already hold a
+    /// block at `FUNDER_BIRTHDAY - 1` (init anchors the account on that tree
+    /// state).
+    pub async fn init(bin: &Path, zebra_rpc_port: u16) -> Result<Funder> {
         let dir = tempfile::tempdir().context("create funder dir")?;
-        let funder = Funder {
-            bin: bin.to_path_buf(),
-            dir,
+        let cfg = FunderConfig {
+            zebra_rpc_port,
+            rpc_port: pick_port()?,
+            user: "funder",
+            password: "funder",
         };
-        let identity = funder.identity();
-        let mut args: Vec<String> = vec![
-            "--name".into(),
-            "funder".into(),
-            "--network".into(),
-            "regtest".into(),
-            "--identity".into(),
-            identity,
-            "--birthday".into(),
-            "2".into(),
-        ];
-        // Two devtool generations differ in how `wallet init` takes the seed and
-        // the regtest activation heights, so gate both on the Ironwood-tier
-        // marker (see `nu6_3_height`):
-        //   - Ironwood devtool: `wallet init` no longer accepts `--mnemonic`; it
-        //     reads the phrase from stdin when stdin is not a terminal. It also
-        //     *requires* `--activation-heights` for `-n regtest` (rejecting it
-        //     otherwise); the heights must match the zebrad config and zkv's
-        //     `network::Network::Regtest` exactly, or NU6.3 consensus diverges.
-        //   - Stock (pre-Ironwood) devtool: takes `--mnemonic` and has no
-        //     `--activation-heights` flag.
-        let stdin = if nu6_3_height().is_some() {
-            let path = funder.write_activation_heights()?;
-            args.push("--activation-heights".into());
-            args.push(path);
-            Some(format!("{FUNDER_MNEMONIC}\n"))
-        } else {
-            args.push("--mnemonic".into());
-            args.push(FUNDER_MNEMONIC.into());
-            None
+        write_funder_toml(dir.path(), &cfg)?;
+        // The funder is a pinned release, so a key the harness writes that the
+        // release does not know would stop its daemon at startup, which every
+        // funded test would report as an opaque RPC timeout. Ask the release
+        // itself first, so the failure names the key.
+        assert_funder_config_check_passes(bin, dir.path())?;
+        funder_init_with_retry(bin, dir.path(), &cfg).await?;
+
+        let child = funder_command(bin)
+            .args(["--datadir", dir.path().to_str().unwrap(), "--regtest"])
+            .stdout(Stdio::null())
+            .stderr(funder_stderr()?)
+            .spawn()
+            .context("spawn funder zecd daemon")?;
+        // Owned by the `Funder` from here, whose Drop kills it, so a failed
+        // startup below cannot leave a daemon behind.
+        let mut funder = Funder {
+            child,
+            base_url: format!("http://127.0.0.1:{}/", cfg.rpc_port),
+            user: cfg.user.to_string(),
+            password: cfg.password.to_string(),
+            http: reqwest::Client::new(),
+            source_ua: String::new(),
+            taddr: String::new(),
+            _dir: dir,
         };
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        funder.run_with_stdin("init", &arg_refs, Some(lwd_port), stdin.as_deref())?;
+        funder.wait_until_rpc_up().await?;
+
+        funder.taddr = funder
+            .call_str("getnewaddress", json!(["", "transparent"]))
+            .await?;
+        funder.source_ua = funder.call_str("getnewaddress", json!([])).await?;
         Ok(funder)
     }
 
-    /// Write the regtest activation-heights TOML the Ironwood devtool's
-    /// `wallet init --activation-heights <file>` consumes (the
-    /// `ActivationHeights` schema: one optional height per upgrade). Must match
-    /// the zebrad config ([`zebrad_toml`]) and zkv's `network::Network::Regtest`
-    /// heights, or the funder's transactions carry the wrong consensus branch id.
-    fn write_activation_heights(&self) -> Result<String> {
-        let path = self.dir.path().join("activation-heights.toml");
-        let nu6_2 = NU6_2_ACTIVATION_HEIGHT;
-        let nu6_3 = NU6_3_ACTIVATION_HEIGHT;
-        let toml = format!(
-            "overwinter = 1\nsapling = 1\nblossom = 1\nheartwood = 1\ncanopy = 1\n\
-             nu5 = 1\nnu6 = 1\nnu6_1 = {nu6_2}\nnu6_2 = {nu6_2}\nnu6_3 = {nu6_3}\n"
-        );
-        std::fs::write(&path, toml).context("write activation-heights.toml")?;
-        Ok(path.to_string_lossy().into_owned())
+    /// The funder's first issued transparent address (index 1; index 0 is the
+    /// miner address).
+    pub fn transparent_address(&self) -> &str {
+        &self.taddr
     }
 
-    fn identity(&self) -> String {
-        self.dir
-            .path()
-            .join("identity.txt")
-            .to_string_lossy()
-            .into_owned()
-    }
-
-    fn wallet_dir(&self) -> String {
-        self.dir.path().to_string_lossy().into_owned()
-    }
-
-    /// Scan the chain via lightwalletd to pick up new transactions / UTXOs.
-    pub fn sync(&self, lwd_port: u16) -> Result<()> {
-        self.run("sync", &[], Some(lwd_port)).map(|_| ())
-    }
-
-    /// Shield all spendable transparent funds (the matured coinbase) into Orchard.
-    pub fn shield(&self, lwd_port: u16) -> Result<()> {
-        let identity = self.identity();
-        self.run("shield", &["--identity", &identity], Some(lwd_port))
-            .map(|_| ())
-    }
-
-    /// Send `zatoshis` to `to_address` (a shielded/unified address).
-    pub fn send(&self, lwd_port: u16, to_address: &str, zatoshis: u64) -> Result<()> {
-        let identity = self.identity();
-        let value = zatoshis.to_string();
-        self.run(
-            "send",
-            &[
-                "--identity",
-                &identity,
-                "--address",
-                to_address,
-                "--value",
-                &value,
-            ],
-            Some(lwd_port),
-        )
-        .map(|_| ())
-    }
-
-    /// Run `zcash-devtool wallet -w <dir> <subcommand> <extra...> [--server .. --connection direct]`.
-    fn run(&self, subcommand: &str, extra: &[&str], lwd_port: Option<u16>) -> Result<String> {
-        self.run_with_stdin(subcommand, extra, lwd_port, None)
-    }
-
-    /// Like [`Funder::run`], but optionally pipes `stdin_input` to the child's
-    /// stdin. The Ironwood devtool's `wallet init` reads its mnemonic from
-    /// stdin (it no longer takes `--mnemonic`).
-    fn run_with_stdin(
-        &self,
-        subcommand: &str,
-        extra: &[&str],
-        lwd_port: Option<u16>,
-        stdin_input: Option<&str>,
-    ) -> Result<String> {
-        let mut args: Vec<String> = vec![
-            "wallet".into(),
-            "-w".into(),
-            self.wallet_dir(),
-            subcommand.into(),
-        ];
-        args.extend(extra.iter().map(|s| s.to_string()));
-        if let Some(port) = lwd_port {
-            args.extend([
-                "--server".into(),
-                format!("127.0.0.1:{port}"),
-                "--connection".into(),
-                "direct".into(),
-            ]);
+    /// Wait until the funder has scanned up to `zebrad`'s current tip, so a
+    /// balance or a send reflects everything mined so far. The daemon syncs
+    /// continuously on its own; there is nothing to drive, only to wait for.
+    ///
+    /// Polls `getblockchaininfo` rather than a wait RPC, so any release the pin
+    /// moves to can serve it.
+    pub async fn sync(&self, zebrad: &Zebrad) -> Result<()> {
+        let target = zebrad
+            .tip_height()
+            .await
+            .context("funder sync: read zebra tip")?;
+        let timeout = Duration::from_secs(300);
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(info) = self.call("getblockchaininfo", json!([])).await {
+                if info.get("blocks").and_then(|b| b.as_u64()).unwrap_or(0) >= target {
+                    return Ok(());
+                }
+            }
+            if Instant::now() >= deadline {
+                bail!("funder did not sync to height {target} within {timeout:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        let mut cmd = Command::new(&self.bin);
-        cmd.args(&args);
-        let output = if let Some(input) = stdin_input {
-            cmd.stdin(Stdio::piped());
-            cmd.stdout(Stdio::piped());
-            cmd.stderr(Stdio::piped());
-            let mut child = cmd
-                .spawn()
-                .with_context(|| format!("spawn devtool {subcommand}"))?;
-            child
-                .stdin
-                .take()
-                .expect("piped stdin")
-                .write_all(input.as_bytes())
-                .with_context(|| format!("write stdin to devtool {subcommand}"))?;
-            child
-                .wait_with_output()
-                .with_context(|| format!("wait for devtool {subcommand}"))?
-        } else {
-            cmd.output()
-                .with_context(|| format!("spawn devtool {subcommand}"))?
-        };
-        if !output.status.success() {
+    }
+
+    /// Sweep [`SHIELD_UTXO_LIMIT`] of the funder's mature transparent coinbase
+    /// into one shielded note, returning the transaction id. The note has no
+    /// change, so it must confirm before the funder can spend it.
+    pub async fn shield(&self) -> Result<String> {
+        let res = self
+            .call(
+                "z_shieldcoinbase",
+                json!(["*", self.source_ua, null, SHIELD_UTXO_LIMIT]),
+            )
+            .await?;
+        let shielded = res
+            .get("shieldingUTXOs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if shielded == 0 {
             bail!(
-                "devtool {subcommand} failed ({}):\nstdout: {}\nstderr: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                tail(&String::from_utf8_lossy(&output.stderr), 30),
+                "funder z_shieldcoinbase selected no coinbase UTXOs: the chain has not matured \
+                 100 blocks past the funder's coinbases, or the funder has not scanned them: {res}"
             );
         }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        let opid = res
+            .get("opid")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("z_shieldcoinbase returned no opid: {res}"))?
+            .to_string();
+        let result = self.await_opid(&opid, Duration::from_secs(600)).await?;
+        result["txid"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("z_shieldcoinbase operation carried no txid: {result}"))
     }
+
+    /// Mine until `txid` has at least one confirmation, one block at a time.
+    ///
+    /// A multi-block `generate` makes zebra's mempool see the tip jump by more
+    /// than one block, which resets it and can drop a transaction accepted
+    /// moments earlier. Confirming block by block avoids that, and turns "the
+    /// funds never arrived" into an error naming the transaction.
+    pub async fn wait_until_mined(&self, zebrad: &Zebrad, txid: &str) -> Result<()> {
+        for _ in 0..MINE_UNTIL_CONFIRMED_BLOCKS {
+            zebrad.generate_blocks(1).await.context("mine one block")?;
+            self.sync(zebrad).await?;
+            if let Ok(tx) = self.call("gettransaction", json!([txid])).await {
+                if tx
+                    .get("confirmations")
+                    .and_then(|c| c.as_i64())
+                    .unwrap_or(0)
+                    >= 1
+                {
+                    return Ok(());
+                }
+            }
+        }
+        let mempool = zebrad
+            .rpc("getrawmempool", json!([]))
+            .await
+            .unwrap_or(Value::Null);
+        bail!(
+            "funder transaction {txid} did not mine within \
+             {MINE_UNTIL_CONFIRMED_BLOCKS} blocks (node mempool: {mempool})"
+        )
+    }
+
+    /// The funder's spendable balance in zatoshis, as `z_sendmany` sees it.
+    pub async fn spendable_zats(&self) -> Result<u64> {
+        let bal = self.call("getbalance", json!([])).await?;
+        let zec = bal
+            .as_f64()
+            .ok_or_else(|| anyhow!("funder getbalance did not return a number: {bal}"))?;
+        Ok((zec * 1e8).round() as u64)
+    }
+
+    /// Send `zatoshis` to `to_address` (a unified, Sapling or transparent
+    /// address), returning the txid once the transaction is broadcast (not
+    /// mined).
+    pub async fn send(&self, to_address: &str, zatoshis: u64) -> Result<String> {
+        let output = json!({ "address": to_address, "amount": zec_str(zatoshis) });
+        let opid = self
+            .call_str("z_sendmany", json!([self.source_ua, [output]]))
+            .await
+            .with_context(|| format!("funder z_sendmany {zatoshis} zat to {to_address}"))?;
+        let result = self.await_opid(&opid, Duration::from_secs(600)).await?;
+        result["txid"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("z_sendmany operation carried no txid: {result}"))
+    }
+
+    /// Drive an async operation to completion and return its `result`, failing
+    /// with the operation's own error. Polls the destructive
+    /// `z_getoperationresult`, which only reports finished operations, so a
+    /// returned entry is always terminal.
+    async fn await_opid(&self, opid: &str, timeout: Duration) -> Result<Value> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let res = self.call("z_getoperationresult", json!([[opid]])).await?;
+            if let Some(entry) = res.as_array().and_then(|a| a.first()) {
+                if entry.get("status").and_then(|s| s.as_str()) != Some("success") {
+                    bail!("funder operation {opid} failed: {entry}");
+                }
+                return Ok(entry.get("result").cloned().unwrap_or(Value::Null));
+            }
+            if Instant::now() >= deadline {
+                bail!("funder operation {opid} did not finish within {timeout:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// One JSON-RPC 1.0 call with Basic auth, bitcoind's dialect.
+    async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let body = json!({ "jsonrpc": "1.0", "id": "harness", "method": method, "params": params });
+        let resp = self
+            .http
+            .post(&self.base_url)
+            .basic_auth(&self.user, Some(&self.password))
+            .json(&body)
+            .send()
+            .await
+            .with_context(|| format!("funder {method}: request"))?;
+        let envelope: Value = resp
+            .json()
+            .await
+            .with_context(|| format!("funder {method}: decode response"))?;
+        if let Some(err) = envelope.get("error").filter(|e| !e.is_null()) {
+            bail!("funder {method}: {err}");
+        }
+        Ok(envelope.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    /// [`Funder::call`] for a method whose result is a string.
+    async fn call_str(&self, method: &str, params: Value) -> Result<String> {
+        let v = self.call(method, params).await?;
+        v.as_str()
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("funder {method} did not return a string: {v}"))
+    }
+
+    async fn wait_until_rpc_up(&mut self) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                bail!(
+                    "funder zecd exited during startup ({status}); \
+                     set FUNDER_STDERR=<file> to capture its logs"
+                );
+            }
+            if self.call("uptime", json!([])).await.is_ok() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!("funder zecd RPC did not come up within 60s");
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+}
+
+impl Drop for Funder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Where the funder daemon's logs go: the file `$FUNDER_STDERR` names, else
+/// nowhere (mirroring `ZEBRAD_STDERR`).
+fn funder_stderr() -> Result<Stdio> {
+    match std::env::var_os("FUNDER_STDERR") {
+        Some(p) => Ok(Stdio::from(
+            std::fs::File::create(&p).context("create FUNDER_STDERR file")?,
+        )),
+        None => Ok(Stdio::null()),
+    }
+}
+
+/// Write the funder's `zecd.toml`.
+///
+/// Only long-stable keys belong here: the funder is a pinned release, and zecd
+/// rejects unknown config keys, so a knob from a newer release would stop it
+/// at startup. [`assert_funder_config_check_passes`] enforces that.
+///
+/// The `[spend]` confirmation depths are load-bearing: `z_shieldcoinbase`
+/// produces a single note with no change, so at the default depths a funder
+/// paying two databases in a row would hit `-6` on the second send while its
+/// own change confirmed. The harness owns the chain and mines every block, so
+/// there is no reorg risk to hedge.
+fn write_funder_toml(dir: &Path, cfg: &FunderConfig) -> Result<()> {
+    let toml = format!(
+        r#"network = "regtest"
+datadir = "{datadir}"
+default_wallet = "default"
+
+[wallets.default]
+dir = "{datadir}/default"
+
+[pools]
+# Orchard is the funder's own pool (spend source and shielding destination);
+# Sapling stays enabled so it can still pay a Sapling-pool database.
+enabled = ["sapling", "orchard"]
+default_receivers = ["orchard"]
+# Needed to see and sweep the transparent coinbase.
+transparent = true
+
+[backend]
+server = "zebra://127.0.0.1:{zebra_rpc_port}"
+connect_timeout_secs = 5
+reconnect_base_secs = 1
+reconnect_max_secs = 2
+
+[rpc]
+bind = "127.0.0.1"
+port = {rpc_port}
+user = "{user}"
+password = "{password}"
+
+[keys]
+auto_unlock = true
+
+[sync]
+interval_secs = 2
+rebroadcast_secs = 2
+
+[spend]
+trusted_confirmations = 1
+untrusted_confirmations = 1
+"#,
+        datadir = dir.display(),
+        zebra_rpc_port = cfg.zebra_rpc_port,
+        rpc_port = cfg.rpc_port,
+        user = cfg.user,
+        password = cfg.password,
+    );
+    std::fs::write(dir.join("zecd.toml"), toml).context("write zecd.toml")
+}
+
+/// A `Command` for the funder binary with the regtest activation heights set
+/// to the chain's. The funder must commit to the same consensus branch ids as
+/// zebra and zkv, or the node rejects everything it sends: NU6.3 follows
+/// [`nu6_3_height`] (the zebrad config's source too), and NU7 is removed,
+/// because zkv's regtest chain never schedules it. Every funder spawn goes
+/// through here.
+fn funder_command(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    match nu6_3_height() {
+        Some(h) => {
+            cmd.env(FUNDER_NU63_HEIGHT_ENV, h.to_string());
+        }
+        None => {
+            cmd.env_remove(FUNDER_NU63_HEIGHT_ENV);
+        }
+    }
+    cmd.env_remove(FUNDER_NU7_HEIGHT_ENV);
+    cmd.env_remove("ZECD_MNEMONIC");
+    cmd
+}
+
+/// Ask the pinned funder release whether it accepts the config the harness
+/// wrote for it (`zecd config check`), so a key it does not know fails here,
+/// named, instead of as a daemon that never answers.
+fn assert_funder_config_check_passes(bin: &Path, dir: &Path) -> Result<()> {
+    let conf = dir.join("zecd.toml");
+    let out = funder_command(bin)
+        .args(["config", "check", "--conf", conf.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .output()
+        .context("spawn funder config check")?;
+    if !out.status.success() {
+        bail!(
+            "the pinned funder release rejects the config the harness wrote for it              (write_funder_toml must use only keys that release knows):
+{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            tail(&String::from_utf8_lossy(&out.stderr), 30)
+        );
+    }
+    Ok(())
+}
+
+/// `zecd init --restore` the funder's wallet, retried while the upstream
+/// settles. The datadir is reset between attempts so a partial init can't
+/// wedge the next one; the mnemonic goes in on stdin, never on the command
+/// line.
+async fn funder_init_with_retry(bin: &Path, dir: &Path, cfg: &FunderConfig) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        match run_funder_init(bin, dir) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if Instant::now() >= deadline {
+                    return Err(e.context("funder zecd init failed after retries"));
+                }
+                for entry in std::fs::read_dir(dir).context("read funder datadir for reset")? {
+                    let path = entry?.path();
+                    if path.is_dir() {
+                        let _ = std::fs::remove_dir_all(&path);
+                    } else {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+                write_funder_toml(dir, cfg)?;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    }
+}
+
+fn run_funder_init(bin: &Path, dir: &Path) -> Result<()> {
+    let mut child = funder_command(bin)
+        .args([
+            "--datadir",
+            dir.to_str().unwrap(),
+            "--regtest",
+            "init",
+            "--restore",
+            "--birthday",
+            &FUNDER_BIRTHDAY.to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawn funder zecd init")?;
+    // Dropping the handle closes the pipe, so init sees EOF after the phrase.
+    child
+        .stdin
+        .take()
+        .context("funder init stdin not piped")?
+        .write_all(format!("{FUNDER_MNEMONIC}\n").as_bytes())
+        .context("write the mnemonic to funder zecd init")?;
+    let out = child
+        .wait_with_output()
+        .context("wait for funder zecd init")?;
+    if !out.status.success() {
+        bail!(
+            "funder zecd init failed ({}):\n{}",
+            out.status,
+            tail(&String::from_utf8_lossy(&out.stderr), 30)
+        );
+    }
+    Ok(())
+}
+
+/// Format zatoshis as an 8-dp decimal string, the amount shape zecd's send
+/// RPCs take.
+fn zec_str(zat: u64) -> String {
+    format!("{}.{:08}", zat / 100_000_000, zat % 100_000_000)
 }
 
 // =============================== zkv (the system under test) ===============================
@@ -1093,38 +1383,15 @@ fn ensure_ok(out: &ZkvOutput, args: &[&str]) -> Result<()> {
 
 // =============================== funded stack ===============================
 
-/// Coinbase blocks mined to the funder up front. zebra finalizes blocks deeper
-/// than `MAX_BLOCK_REORG_HEIGHT` (= coinbase maturity - 1 = 99) below the tip;
-/// only finalized blocks are persisted and survive the miner-swap restart, so
-/// mining 120 finalizes the funder's coinbases at heights ~1..21 (the
-/// non-finalized rest are dropped on restart, which is what keeps the funder
-/// from ever holding an immature coinbase).
-const FUNDER_COINBASES: u32 = 120;
-
-/// After restarting mining to a throwaway address, mine this many blocks: the
-/// restart resets the tip to the finalized height (~21) and this tail re-grows
-/// the chain so the surviving funder coinbases are well past the 100-block
-/// maturity.
-const MATURITY_TAIL: u32 = 130;
-
-/// A throwaway P2SH address that mines the maturity tail (the funder does not
-/// control it).
-const TAIL_MINER_ADDRESS: &str = "t27eWDgjFYJGVXmzrXeVjnb5J3uXDM9xH9v";
-
-/// Blocks mined to confirm the shielding transaction. The shielded note must
-/// reach the trusted confirmation depth (3) before the funder can spend it;
-/// the extra cover tip skew between zebrad and lightwalletd.
-const SHIELD_CONFIRMATIONS: u32 = 6;
-
 /// External (untrusted) receives are spendable at 10 confirmations under the
 /// default ZIP-315 policy; a couple extra cover tip skew.
 pub const FUNDING_CONFIRMATIONS: u32 = 12;
 
-/// A regtest chain with a funded `zcash-devtool` wallet in front of it, ready
-/// to pay a zkv database.
+/// A regtest chain with a funded `zecd` wallet in front of it, ready to pay a
+/// zkv database.
 ///
-/// This is the expensive part of any funded test (mine, mature, shield, sync:
-/// a few minutes and ~250 blocks), so it lives here rather than in one test
+/// This is the expensive part of any funded test (mine, mature, shield: a
+/// minute or two and ~140 blocks), so it lives here rather than in one test
 /// file: a second funded test that copied it would pay the whole cost again to
 /// reach the same starting point.
 pub struct FundedStack {
@@ -1134,46 +1401,70 @@ pub struct FundedStack {
 }
 
 impl FundedStack {
-    /// Bring up zebrad + lightwalletd and fund the devtool wallet.
-    pub async fn up(zebrad_bin: &Path, lwd_bin: &Path, devtool_bin: &Path) -> Result<FundedStack> {
-        let funder_taddr = Funder::derive_transparent_address(devtool_bin)
-            .context("derive funder transparent address")?;
-        let mut zebrad = Zebrad::start_with_miner(zebrad_bin, &funder_taddr)
+    /// Bring up zebrad + lightwalletd and fund the funder.
+    ///
+    /// The funder's miner address is derived offline before the node exists,
+    /// so zebra mines to the funder from genesis: no seed blocks to a throwaway
+    /// address and no miner-swap restart (zebra's asynchronous non-finalized
+    /// backup can drop just-mined blocks across one). Every later block pays the
+    /// funder too, which is harmless: `z_shieldcoinbase` skips immature
+    /// coinbase.
+    pub async fn up(zebrad_bin: &Path, lwd_bin: &Path, funder_bin: &Path) -> Result<FundedStack> {
+        let miner_taddr = derive_funder_transparent_address(funder_bin, 0)
+            .context("derive the funder's miner address offline")?;
+        let zebrad = Zebrad::start_with_miner(zebrad_bin, &miner_taddr)
             .await
             .context("start zebrad mining to the funder")?;
         zebrad
-            .generate_blocks(FUNDER_COINBASES)
+            .generate_blocks(FUNDER_COINBASES + MATURITY_TAIL)
             .await
-            .context("mine the funder's coinbases")?;
-        // Mine the maturity tail somewhere else, so the funder's balance is
-        // exactly what the coinbases above gave it.
-        zebrad
-            .restart_with_miner(TAIL_MINER_ADDRESS)
-            .await
-            .context("restart zebrad mining to the throwaway address")?;
-        zebrad
-            .generate_blocks(MATURITY_TAIL)
-            .await
-            .context("mine the maturity tail")?;
+            .context("mine and mature the funder's coinbases")?;
 
         let lwd = Lightwalletd::start(lwd_bin, zebrad.rpc_port)
             .await
             .context("start lightwalletd")?;
 
-        let funder = Funder::init(devtool_bin, lwd.grpc_port).context("initialise funder")?;
+        let funder = Funder::init(funder_bin, zebrad.rpc_port)
+            .await
+            .context("initialise the funding wallet")?;
+        // The daemon and the offline derivation must agree on the mnemonic's
+        // addresses, or the coinbase zebra has been mining belongs to nobody.
+        // A fresh wallet's first issued address is index 1 (account creation
+        // already exposed index 0, the miner address).
+        let expected_issued = derive_funder_transparent_address(funder_bin, 1)
+            .context("derive the funder's expected first issued address offline")?;
+        anyhow::ensure!(
+            funder.transparent_address() == expected_issued,
+            "the funder daemon issued {} as its first transparent address, but offline \
+             derive-address puts index 1 at {expected_issued} (and mined-to index 0 at \
+             {miner_taddr})",
+            funder.transparent_address()
+        );
         funder
-            .sync(lwd.grpc_port)
+            .sync(&zebrad)
+            .await
             .context("funder sync (coinbase)")?;
+        let shield_txid = funder
+            .shield()
+            .await
+            .context("shield the funder's coinbase")?;
         funder
-            .shield(lwd.grpc_port)
-            .context("shield transparent coinbase into Orchard")?;
+            .wait_until_mined(&zebrad, &shield_txid)
+            .await
+            .context("confirm the funder's shielding transaction")?;
         zebrad
             .generate_blocks(SHIELD_CONFIRMATIONS)
             .await
-            .context("confirm shield")?;
+            .context("age the funder's shielded note")?;
         funder
-            .sync(lwd.grpc_port)
+            .sync(&zebrad)
+            .await
             .context("funder sync (shielded)")?;
+        // Fail here rather than in whichever test first asks to be paid.
+        anyhow::ensure!(
+            funder.spendable_zats().await? > 0,
+            "the funder shielded its coinbase in {shield_txid} but has no spendable balance"
+        );
 
         Ok(FundedStack {
             zebrad,
@@ -1183,15 +1474,24 @@ impl FundedStack {
     }
 
     /// Send `zats` to a zkv database's funding address and mine it to
-    /// spendability.
+    /// spendability: block by block until it confirms, then the rest of
+    /// [`FUNDING_CONFIRMATIONS`].
     pub async fn fund(&self, funding_ua: &str, zats: u64) -> Result<()> {
-        self.funder
-            .send(self.lwd.grpc_port, funding_ua, zats)
-            .context("fund the zkv wallet")?;
-        self.zebrad
-            .generate_blocks(FUNDING_CONFIRMATIONS)
+        let txid = self
+            .funder
+            .send(funding_ua, zats)
             .await
-            .context("confirm the funding send to spendability")
+            .context("fund the zkv wallet")?;
+        self.funder
+            .wait_until_mined(&self.zebrad, &txid)
+            .await
+            .context("confirm the funding send")?;
+        self.zebrad
+            .generate_blocks(FUNDING_CONFIRMATIONS - 1)
+            .await
+            .context("confirm the funding send to spendability")?;
+        // The funder pays the next database from the change of this send.
+        self.funder.sync(&self.zebrad).await
     }
 }
 

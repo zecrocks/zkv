@@ -1,6 +1,6 @@
 //! Unfunded regtest surface: everything zkv can (and must refuse to) do
 //! before a database holds funds or an INIT. Needs only zebrad + lightwalletd
-//! (no funding wallet), so it runs even where `DEVTOOL_BIN` is unavailable.
+//! (no funding wallet), so it runs even where `ZKV_FUNDER_BIN` is unavailable.
 //!
 //! Covers: creating a regtest database against a live chain (birthday pinned
 //! near the tip), the self-describing `zkvregtest1...` address (offline

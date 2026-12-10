@@ -3,12 +3,12 @@ name: Regtest E2E
 # Live tier: brings up a zebra (Regtest) node with a lightwalletd in front of
 # it and drives the real zkv CLI binary through the full database lifecycle
 # (init, fund, INIT, set/get/del, history, roles, watch-only, shallow); see
-# regtest-harness/. It also runs zcash-devtool (regtest-enabled) as the
-# funding wallet, used to shield a mined transparent coinbase into Orchard and
-# fund the zkv wallet (regtest can't mine an Orchard coinbase directly).
-# No zingo-infra: the harness mines via zebrad's Regtest-only `generate` RPC,
-# so it has no zebra crate dependency. zebrad, lightwalletd and zcash-devtool
-# are all extracted from Docker images.
+# regtest-harness/. It also runs a released zecd daemon as the funding wallet,
+# driven over its JSON-RPC: zebra mines a transparent coinbase to it, it
+# shields the matured coinbase and pays the zkv wallet (regtest can't mine a
+# shielded coinbase directly). No zingo-infra: the harness mines via zebrad's
+# Regtest-only `generate` RPC, so it has no zebra crate dependency. zebrad,
+# lightwalletd and the zecd funder are all extracted from Docker images.
 #
 # This is the ONE live tier. It used to be split in two: this workflow ran a
 # pre-Ironwood (stock zebra) stack, and `regtest-ironwood.yml` ran the Ironwood
@@ -66,9 +66,8 @@ on:
 # `-22 parse error: bad tx header`. `6.0.0` is the released Ironwood zebra,
 # and the tag this tier has been green against.
 #
-# The lightwalletd and zcash-devtool images are likewise Ironwood builds, and
-# are digest-pinned because they are development artifacts rather than tagged
-# upstream releases. Official Ironwood-capable lightwalletd releases have
+# The lightwalletd image is likewise an Ironwood build, and is digest-pinned
+# because it is a development artifact rather than a tagged upstream release. Official Ironwood-capable lightwalletd releases have
 # started appearing (`electriccoinco/lightwalletd:v0.5.x`); moving onto them is
 # a follow-up worth doing on its own so a failure is attributable to the image
 # swap.
@@ -86,7 +85,20 @@ env:
   ZKV_OLD_REF: "v0.1.0"
   ZEBRAD_IMAGE_PINNED: "6.0.0"
   LWD_IMAGE: "emersonian/zcash-lwd-ironwood@sha256:5f63b64ed788330ad8fe859fbbb334ceea844cf8a376318e7e25fbd3351b2f9f"
-  DEVTOOL_IMAGE: "emersonian/zcash-devtool@sha256:fd95d8b432f47d3eec6e5f1eca0bdfbb8daa094c28742d230bec3ac47957bd6c"
+  # The funding wallet is a *released* zecd, from its digest-pinned GHCR image,
+  # driven over JSON-RPC straight against zebrad (the same funder model, and
+  # the same pin, as zecd's own regtest tier). A release rather than the wallet
+  # engine zkv embeds keeps the two sides of every funded test independent: a
+  # regression in the engine cannot mask itself by being on both the paying and
+  # the paid side. 0.9.0-rc2 reads `ZECD_REGTEST_NU63_HEIGHT`, which the harness
+  # sets to the chain's NU6.3 height (and leaves NU7 unset: zkv's regtest chain
+  # schedules none). Bump it with any consensus change, or the funder stops
+  # understanding the chain it funds. Resolve a new digest with:
+  #   TOKEN=$(curl -sL "https://ghcr.io/token?scope=repository:zecrocks/zecd:pull&service=ghcr.io" | jq -r .token)
+  #   curl -sI -H "Authorization: Bearer $TOKEN" \
+  #     -H "Accept: application/vnd.oci.image.index.v1+json" \
+  #     https://ghcr.io/v2/zecrocks/zecd/manifests/<tag> | grep -i docker-content-digest
+  ZKV_FUNDER_IMAGE: "ghcr.io/zecrocks/zecd@sha256:af8947d1ff4737b615240552804b0ec62ab3eceb43408b3334e40a258b22fc19"  # 0.9.0-rc2
 
 concurrency:
   group: regtest-${{ github.event_name }}-${{ github.ref }}
@@ -187,18 +199,16 @@ jobs:
           echo "Testing against zfnd/zebra:$tag"
           echo "ZEBRAD_IMAGE_TAG=$tag" >> "$GITHUB_ENV"
 
-      # Extract zebrad + lightwalletd + zcash-devtool from their Docker images.
-      # The harness drives all three as subprocesses (it reads ZEBRAD_BIN /
-      # LIGHTWALLETD_BIN / DEVTOOL_BIN), so we only need the binaries.
+      # Extract zebrad + lightwalletd + the zecd funder from their Docker
+      # images. The harness drives all three as subprocesses (it reads
+      # ZEBRAD_BIN / LIGHTWALLETD_BIN / ZKV_FUNDER_BIN), so we only need the
+      # binaries.
       #
-      # zcash-devtool is the funding wallet: it shields a mined transparent
-      # coinbase into Orchard and sends it to the zkv wallet, since regtest
-      # can't mine an Orchard coinbase a shielded wallet would scan. It comes
-      # from an image rather than a source build because the Ironwood devtool
-      # is what the harness's funder path targets (see `Funder::init`:
-      # `wallet init` reads the mnemonic from stdin and requires
-      # `--activation-heights` for regtest).
-      - name: Provision zebrad + lightwalletd + devtool from images
+      # The funder is a released zecd daemon talking straight to zebrad's
+      # JSON-RPC: it shields a mined transparent coinbase and pays the zkv
+      # wallet, since regtest can't mine a shielded coinbase a wallet would
+      # scan.
+      - name: Provision zebrad + lightwalletd + zecd funder from images
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/bin"
@@ -215,10 +225,11 @@ jobs:
           }
           extract "zfnd/zebra:$ZEBRAD_IMAGE_TAG" zebrad
           extract "$LWD_IMAGE" lightwalletd
-          extract "$DEVTOOL_IMAGE" zcash-devtool
+          extract "$ZKV_FUNDER_IMAGE" zecd
           echo "ZEBRAD_BIN=$RUNNER_TEMP/bin/zebrad" >> "$GITHUB_ENV"
           echo "LIGHTWALLETD_BIN=$RUNNER_TEMP/bin/lightwalletd" >> "$GITHUB_ENV"
-          echo "DEVTOOL_BIN=$RUNNER_TEMP/bin/zcash-devtool" >> "$GITHUB_ENV"
+          echo "ZKV_FUNDER_BIN=$RUNNER_TEMP/bin/zecd" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/bin/zecd" --version
 
       # The harness is its own workspace, so the root ci.yml's clippy never
       # sees it; lint it here where it is already being compiled.
@@ -232,15 +243,16 @@ jobs:
           # sides that must agree, or consensus diverges:
           #   - zebra:  `"NU6.3" = 8` (harness `zebrad_toml`)
           #   - wallet: `network::REGTEST_NU6_3_HEIGHT = 8` (crates/zkv/src/network.rs)
-          #   - funder: devtool `--activation-heights` `nu6_3 = 8` (harness `Funder::init`)
+          #   - funder: `ZECD_REGTEST_NU63_HEIGHT = 8` (harness `funder_command`)
           # zkv activates NU6.3 on regtest unconditionally, so this is not
           # optional: without it the chain has no NU6.3 and the wallet's V6
           # transactions are rejected as `bad tx header`.
           ZKV_REGTEST_NU6_3: "1"
-          # Capture zebrad's logs so a startup failure is diagnosable from the
-          # CI run.
+          # Capture zebrad's and the funder's logs so a startup failure is
+          # diagnosable from the CI run.
           ZEBRAD_STDERR: ${{ runner.temp }}/zebrad.log
-          # ZEBRAD_BIN / LIGHTWALLETD_BIN / DEVTOOL_BIN are exported by the
+          FUNDER_STDERR: ${{ runner.temp }}/funder.log
+          # ZEBRAD_BIN / LIGHTWALLETD_BIN / ZKV_FUNDER_BIN are exported by the
           # provisioning step above.
         # --locked: build against the committed lock. Single-threaded: two
         # zebrad+lightwalletd stacks plus Orchard proving would contend badly
@@ -255,3 +267,5 @@ jobs:
           df -h / "$RUNNER_TEMP" || true
           echo "== zebrad log (last 200 lines) =="
           tail -n 200 "$RUNNER_TEMP/zebrad.log" 2>/dev/null || echo "(no zebrad log was written)"
+          echo "== funder log (last 200 lines) =="
+          tail -n 200 "$RUNNER_TEMP/funder.log" 2>/dev/null || echo "(no funder log was written)"
