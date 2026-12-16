@@ -55,7 +55,7 @@ pub const REGTEST_NU6_3_HEIGHT: u32 = 8;
 
 /// The fixed regtest chain parameters, as a [`LocalNetwork`].
 ///
-/// NU7 is not scheduled on regtest. The protocol crates carry it
+/// NU7 and NU8 are not scheduled on regtest. The protocol crates carry it
 /// unconditionally (mainnet and testnet heights included), but the harness's
 /// zebra and zecd funder run an NU6.3 chain, and the wallet engine leaves
 /// NU7 off regtest unless `ZECD_REGTEST_NU7_HEIGHT` asks for it, which
@@ -76,6 +76,7 @@ fn regtest_activation() -> LocalNetwork {
         nu6_2: nu62,
         nu6_3: nu63,
         nu7: None,
+        nu8: None,
     }
 }
 

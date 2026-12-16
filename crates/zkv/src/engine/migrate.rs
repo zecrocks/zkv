@@ -108,12 +108,12 @@ fn derive_ufvk(db_name: &str, cfg: &WalletConfig) -> anyhow::Result<String> {
             let usk =
                 UnifiedSpendingKey::from_seed(&cfg.network, seed.expose_secret(), account_index)
                     .map_err(crate::error::Error::from)?;
-            Ok(usk.to_unified_full_viewing_key().encode(&cfg.network))
+            Ok(usk.to_unified_full_viewing_key().encode(&cfg.network)?)
         }
         Role::Watch => {
             if let Some(addr) = cfg.zkv_address.as_deref() {
                 let parsed = parse_zkv_addr(addr)?;
-                return Ok(parsed.ufvk.encode(&cfg.network));
+                return Ok(parsed.ufvk.encode(&cfg.network)?);
             }
             // A watch database created before the address was recorded. The
             // wallet database is all that is left to read it from; if that is
@@ -176,7 +176,7 @@ fn ufvk_in_db(cfg: &WalletConfig) -> Option<String> {
         .ok()?;
         let id = crate::internal::account::select_account(&db, cfg, "").ok()?;
         let account = db.get_account(id).ok()??;
-        Some(account.ufvk()?.encode(&cfg.network))
+        account.ufvk()?.encode(&cfg.network).ok()
     };
     read(false).or_else(|| read(true))
 }
@@ -307,7 +307,12 @@ mod tests {
         .unwrap();
         assert_eq!(
             cfg.ufvk.as_deref(),
-            Some(usk.to_unified_full_viewing_key().encode(&Network::Main)).as_deref(),
+            Some(
+                usk.to_unified_full_viewing_key()
+                    .encode(&Network::Main)
+                    .unwrap()
+            )
+            .as_deref(),
         );
     }
 
@@ -348,11 +353,15 @@ mod tests {
         // The pin is the *pool-restricted* key the address encodes, which is
         // what `zkv watch` imported into the wallet database, not the full
         // key the seed would derive. Matching the account is the whole point.
-        let from_address = parse_zkv_addr(&addr).unwrap().ufvk.encode(&Network::Test);
+        let from_address = parse_zkv_addr(&addr)
+            .unwrap()
+            .ufvk
+            .encode(&Network::Test)
+            .unwrap();
         assert_eq!(cfg.ufvk.as_deref(), Some(from_address.as_str()));
         assert_ne!(
             cfg.ufvk.as_deref(),
-            Some(ufvk.encode(&Network::Test)).as_deref(),
+            Some(ufvk.encode(&Network::Test).unwrap()).as_deref(),
             "a watch database pins the restricted key, not the full one",
         );
 

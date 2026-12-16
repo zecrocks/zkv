@@ -218,4 +218,23 @@ mod tests {
             "demo address should be testnet"
         );
     }
+
+    /// A zkv address minted by an earlier build re-encodes byte for byte. The
+    /// Zakura 7.0 crates added ZIP 316 Revision 2 encodings; a zkv address is
+    /// the Revision 0 one, and a change there would silently mint different
+    /// addresses for the same database.
+    #[test]
+    fn demo_address_re_encodes_identically() {
+        use crate::network::Network;
+
+        let parsed = parse_zkv_addr(DEMO_ZKV_ADDRESS).expect("demo address must parse");
+        let again = crate::protocol::encode_zkv_addr(
+            &parsed.ufvk,
+            &Network::Test,
+            parsed.pool,
+            parsed.birthday,
+        )
+        .expect("demo address must re-encode");
+        assert_eq!(again, DEMO_ZKV_ADDRESS);
+    }
 }

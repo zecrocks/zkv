@@ -101,7 +101,7 @@ where
             };
             if account
                 .ufvk()
-                .is_some_and(|k| k.encode(&cfg.network) == want)
+                .is_some_and(|k| k.encode(&cfg.network).is_ok_and(|enc| enc == want))
             {
                 return Ok(*id);
             }

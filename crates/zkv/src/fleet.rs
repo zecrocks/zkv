@@ -339,7 +339,7 @@ fn account_in_shard(
         let Some(ufvk) = account.ufvk() else {
             continue;
         };
-        if ufvk.encode(&network) == want {
+        if ufvk.encode(&network).is_ok_and(|enc| enc == want) {
             return Ok(Some(id.expose_uuid().as_bytes().to_vec()));
         }
     }
@@ -442,7 +442,7 @@ fn enrol(cfg: &mut WalletConfig, db_name: &str) -> anyhow::Result<()> {
         })?;
         let ufvk = crate::protocol::parse_zkv_addr(addr)?
             .ufvk
-            .encode(&cfg.network);
+            .encode(&cfg.network)?;
         cfg.pin_ufvk(&ufvk)?;
     }
     let manifest = manifest_for(cfg)?;
@@ -712,7 +712,7 @@ mod shard_lookup_tests {
         let shards = existing_shard_dirs_in(root.path());
         assert_eq!(shards.len(), 2);
 
-        let want = ufvk_for(4).encode(&NET);
+        let want = ufvk_for(4).encode(&NET).unwrap();
         let (dir, uuid) = search_shards(&shards, NET, &want, None).unwrap().unwrap();
         assert_eq!(dir, second);
         assert_eq!(uuid.len(), 16, "an account UUID is 16 bytes");
@@ -721,7 +721,7 @@ mod shard_lookup_tests {
         let found = account_in_shard(&dir, NET, &want).unwrap().unwrap();
         assert_eq!(found, uuid);
         // A different member in the same shard resolves to a different account.
-        let other = search_shards(&shards, NET, &ufvk_for(3).encode(&NET), None)
+        let other = search_shards(&shards, NET, &ufvk_for(3).encode(&NET).unwrap(), None)
             .unwrap()
             .unwrap();
         assert_eq!(other.0, second);
@@ -735,9 +735,11 @@ mod shard_lookup_tests {
         let shards = existing_shard_dirs_in(root.path());
         // The member is enrolled but not imported yet: the caller turns this
         // into "importing", never into somebody else's account.
-        assert!(search_shards(&shards, NET, &ufvk_for(9).encode(&NET), None)
-            .unwrap()
-            .is_none());
+        assert!(
+            search_shards(&shards, NET, &ufvk_for(9).encode(&NET).unwrap(), None)
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// A shard holds several members' accounts, so a balance read that sums the
@@ -763,10 +765,10 @@ mod shard_lookup_tests {
         // The account each member's viewing key opens is its own, and the two
         // are different. That is the property every scoped read rests on: a
         // summary keyed by account can then be looked up rather than summed.
-        let a = account_in_shard(&dir, NET, &ufvk_for(1).encode(&NET))
+        let a = account_in_shard(&dir, NET, &ufvk_for(1).encode(&NET).unwrap())
             .unwrap()
             .unwrap();
-        let b = account_in_shard(&dir, NET, &ufvk_for(2).encode(&NET))
+        let b = account_in_shard(&dir, NET, &ufvk_for(2).encode(&NET).unwrap())
             .unwrap()
             .unwrap();
         assert_ne!(a, b);
@@ -788,7 +790,7 @@ mod shard_lookup_tests {
         let first = shard(root.path(), 0, &[1]);
         let second = shard(root.path(), 1, &[2]);
         let shards = existing_shard_dirs_in(root.path());
-        let want = ufvk_for(2).encode(&NET);
+        let want = ufvk_for(2).encode(&NET).unwrap();
 
         // Hint points at the wrong shard.
         let (dir, _) = search_shards(&shards, NET, &want, Some("shard-0000"))
@@ -801,9 +803,14 @@ mod shard_lookup_tests {
             .unwrap();
         assert_eq!(dir, second);
         // And the right hint is honoured.
-        let (dir, _) = search_shards(&shards, NET, &ufvk_for(1).encode(&NET), Some("shard-0000"))
-            .unwrap()
-            .unwrap();
+        let (dir, _) = search_shards(
+            &shards,
+            NET,
+            &ufvk_for(1).encode(&NET).unwrap(),
+            Some("shard-0000"),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(dir, first);
     }
 

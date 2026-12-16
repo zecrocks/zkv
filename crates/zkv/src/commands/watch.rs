@@ -39,12 +39,15 @@ impl Command {
             );
         }
 
-        let name = self.name.clone().unwrap_or_else(|| {
-            // Derive a short name from the first ~10 chars of the UFVK string.
-            let ufvk_str = encode_ufvk_for_pool(&parsed.ufvk, &network, parsed.pool);
-            let suffix: String = ufvk_str.chars().skip(7).take(8).collect();
-            format!("watch-{suffix}")
-        });
+        let name = match self.name.clone() {
+            Some(name) => name,
+            None => {
+                // Derive a short name from the first ~10 chars of the UFVK string.
+                let ufvk_str = encode_ufvk_for_pool(&parsed.ufvk, &network, parsed.pool)?;
+                let suffix: String = ufvk_str.chars().skip(7).take(8).collect();
+                format!("watch-{suffix}")
+            }
+        };
 
         let dir = db_dir(&name)?;
         if dir.join("keys.toml").exists() {

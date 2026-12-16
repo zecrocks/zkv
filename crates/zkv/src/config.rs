@@ -293,7 +293,7 @@ impl WalletConfig {
             Some(
                 crate::protocol::parse_zkv_addr(zkv_address)?
                     .ufvk
-                    .encode(&network),
+                    .encode(&network)?,
             )
         };
         write_config(

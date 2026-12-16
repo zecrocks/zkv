@@ -214,7 +214,7 @@ fn zkv_addr_encodes_under_zkv_hrp_and_round_trips() {
         // decodes in standard tooling (wallets ignore the zkv-meta item).
         let uview = zkv_addr_to_uview(&addr).unwrap();
         assert!(uview.starts_with(uhrp), "got {uview}");
-        let (decoded_net, _) = unified::Ufvk::decode(&uview).expect("standard Ufvk decode");
+        let (decoded_net, _, _) = unified::Ufvk::decode(&uview).expect("standard Ufvk decode");
         assert_eq!(decoded_net, nt);
     }
 }
@@ -225,7 +225,7 @@ fn parse_zkv_addr_rejects_plain_uview_and_missing_meta() {
     let ufvk = sample_ufvk(net, 0x55);
     // A plain uview (no zkv HRP, no meta) is not a zkv address; the
     // rejection must guide the user toward enabling it for zkv.
-    let plain_uview = encode_ufvk_for_pool(&ufvk, &net, ShieldedPool::Orchard);
+    let plain_uview = encode_ufvk_for_pool(&ufvk, &net, ShieldedPool::Orchard).unwrap();
     let uview_err = parse_zkv_addr(&plain_uview).unwrap_err().to_string();
     assert!(
         uview_err.contains("viewing key") && uview_err.contains("enabled for zkv"),
@@ -791,8 +791,8 @@ fn encode_ufvk_for_orchard_strips_sapling() {
         UnifiedSpendingKey::from_seed(&params, &seed, zip32::AccountId::ZERO).expect("derive USK");
     let ufvk = usk.to_unified_full_viewing_key();
 
-    let full_encoded = ufvk.encode(&params);
-    let (_, full) = unified::Ufvk::decode(&full_encoded).expect("decode full UFVK");
+    let full_encoded = ufvk.encode(&params).unwrap();
+    let (_, _, full) = unified::Ufvk::decode(&full_encoded).expect("decode full UFVK");
     assert!(
         full.items()
             .iter()
@@ -800,8 +800,8 @@ fn encode_ufvk_for_orchard_strips_sapling() {
         "control: USK-derived UFVK should contain sapling",
     );
 
-    let stripped = encode_ufvk_for_pool(&ufvk, &params, ShieldedPool::Orchard);
-    let (_, stripped_container) = unified::Ufvk::decode(&stripped).expect("decode stripped");
+    let stripped = encode_ufvk_for_pool(&ufvk, &params, ShieldedPool::Orchard).unwrap();
+    let (_, _, stripped_container) = unified::Ufvk::decode(&stripped).expect("decode stripped");
     let items = stripped_container.items();
     assert!(
         !items.iter().any(|i| matches!(i, unified::Fvk::Sapling(_))),
@@ -884,8 +884,8 @@ fn encode_ufvk_for_sapling_strips_orchard() {
         UnifiedSpendingKey::from_seed(&params, &seed, zip32::AccountId::ZERO).expect("derive USK");
     let ufvk = usk.to_unified_full_viewing_key();
 
-    let stripped = encode_ufvk_for_pool(&ufvk, &params, ShieldedPool::Sapling);
-    let (_, stripped_container) = unified::Ufvk::decode(&stripped).expect("decode stripped");
+    let stripped = encode_ufvk_for_pool(&ufvk, &params, ShieldedPool::Sapling).unwrap();
+    let (_, _, stripped_container) = unified::Ufvk::decode(&stripped).expect("decode stripped");
     let items = stripped_container.items();
     assert!(
         !items.iter().any(|i| matches!(i, unified::Fvk::Orchard(_))),

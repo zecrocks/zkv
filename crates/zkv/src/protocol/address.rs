@@ -90,16 +90,16 @@ fn zkv_container<P: consensus::Parameters>(
     pool: ShieldedPool,
     birthday: u32,
 ) -> anyhow::Result<(NetworkType, unified::Ufvk)> {
-    let stripped = encode_ufvk_for_pool(ufvk, params, pool);
-    let (net, container) =
+    let stripped = encode_ufvk_for_pool(ufvk, params, pool)?;
+    let (net, revision, container) =
         unified::Ufvk::decode(&stripped).expect("internal: just-encoded UFVK must round-trip");
-    let mut items = container.items();
-    items.push(unified::Fvk::Unknown {
+    let mut items = container.items_as_parsed().to_vec();
+    items.push(unified::Uitem::Data(unified::Fvk::Unknown {
         typecode: TC_ZKV_META,
         data: birthday.to_be_bytes().to_vec(),
-    });
-    let with_meta =
-        unified::Ufvk::try_from_items(items).map_err(|e| anyhow!("add zkv meta item: {e}"))?;
+    }));
+    let with_meta = unified::Ufvk::try_from_items(revision, items)
+        .map_err(|e| anyhow!("add zkv meta item: {e}"))?;
     Ok((net, with_meta))
 }
 
@@ -138,29 +138,40 @@ pub fn zkv_addr_to_uview(zkv_addr: &str) -> anyhow::Result<String> {
 /// *other* shielded component; a zkv database publishes exactly one pool. For
 /// Orchard this strips Sapling (the original behavior); for Sapling it strips
 /// Orchard.
+///
+/// Always encodes at ZIP 316 Revision 0: the `uview`/`zkv` HRP family a zkv
+/// address relabels between is the Revision 0 one, and a zkv database key
+/// carries no Revision 2 item (no expiry metadata), so this is the encoding
+/// every zkv address has had. A key that only Revision 2 could represent is an
+/// error rather than a silently different address format.
 pub fn encode_ufvk_for_pool<P: consensus::Parameters>(
     ufvk: &UnifiedFullViewingKey,
     params: &P,
     pool: ShieldedPool,
-) -> String {
-    let full = ufvk.encode(params);
-    let (network_type, container) =
+) -> anyhow::Result<String> {
+    let full = ufvk
+        .encode_revision(params, unified::Revision::R0)
+        .map_err(|e| anyhow!("encode viewing key: {e}"))?;
+    let (network_type, revision, container) =
         unified::Ufvk::decode(&full).expect("internal: just-encoded UFVK must round-trip");
-    let items: Vec<unified::Fvk> = container
-        .items()
-        .into_iter()
+    let items: Vec<unified::Uitem<unified::Fvk>> = container
+        .items_as_parsed()
+        .iter()
         .filter(|item| match pool {
             // Keep the chosen pool; drop the other shielded item. Ironwood shares
             // the Orchard receiver, so it keeps the Orchard component.
             ShieldedPool::Orchard | ShieldedPool::Ironwood => {
-                !matches!(item, unified::Fvk::Sapling(_))
+                !matches!(item, unified::Uitem::Data(unified::Fvk::Sapling(_)))
             }
-            ShieldedPool::Sapling => !matches!(item, unified::Fvk::Orchard(_)),
+            ShieldedPool::Sapling => {
+                !matches!(item, unified::Uitem::Data(unified::Fvk::Orchard(_)))
+            }
         })
+        .cloned()
         .collect();
-    unified::Ufvk::try_from_items(items)
+    Ok(unified::Ufvk::try_from_items(revision, items)
         .expect("internal: stripping one shielded pool preserves a valid UFVK")
-        .encode(&network_type)
+        .encode(&network_type))
 }
 
 /// The [`UnifiedAddressRequest`] for a database's single shielded pool: a
@@ -206,7 +217,7 @@ pub fn parse_zkv_addr(s: &str) -> anyhow::Result<ParsedZkvAddr> {
         }
     })?;
     let uview = relabel_hrp(s, uview_hrp(network))?;
-    let (net2, container) = unified::Ufvk::decode(&uview).map_err(|e| {
+    let (net2, revision, container) = unified::Ufvk::decode(&uview).map_err(|e| {
         anyhow!("this zkv address doesn't contain a valid unified viewing key: {e}")
     })?;
     debug_assert_eq!(network, net2);
@@ -236,19 +247,24 @@ pub fn parse_zkv_addr(s: &str) -> anyhow::Result<ParsedZkvAddr> {
 
     // Strip the zkv-meta item before handing the container to
     // `UnifiedFullViewingKey::parse`, so it sees a pristine standard UFVK.
-    let clean_items: Vec<unified::Fvk> = container
-        .items()
-        .into_iter()
-        .filter(
-            |f| !matches!(f, unified::Fvk::Unknown { typecode, .. } if *typecode == TC_ZKV_META),
-        )
+    let clean_items: Vec<unified::Uitem<unified::Fvk>> = container
+        .items_as_parsed()
+        .iter()
+        .filter(|f| {
+            !matches!(
+                f,
+                unified::Uitem::Data(unified::Fvk::Unknown { typecode, .. })
+                    if *typecode == TC_ZKV_META
+            )
+        })
+        .cloned()
         .collect();
-    let clean = unified::Ufvk::try_from_items(clean_items)
+    let clean = unified::Ufvk::try_from_decoded_items(revision, clean_items)
         .map_err(|e| anyhow!("could not rebuild UFVK without zkv meta: {e}"))?;
     let ufvk =
         UnifiedFullViewingKey::parse(&clean).map_err(|e| anyhow!("could not parse UFVK: {e}"))?;
 
-    if ufvk.transparent().is_none() {
+    if ufvk.p2pkh().is_none() {
         bail!(
             "this zkv address is missing a transparent component, which zkv needs to \
              derive the database's signing key"
@@ -299,7 +315,7 @@ pub fn network_from_type(network: NetworkType) -> anyhow::Result<crate::network:
 /// Derive the zkv signing pubkey from a UFVK at the fixed scope+index.
 pub fn zkv_verifying_pubkey(ufvk: &UnifiedFullViewingKey) -> anyhow::Result<secp256k1::PublicKey> {
     let acct = ufvk
-        .transparent()
+        .p2pkh()
         .ok_or_else(|| anyhow!("UFVK has no transparent component"))?;
     let index = NonHardenedChildIndex::from_index(ZKV_TRANSPARENT_INDEX)
         .ok_or_else(|| anyhow!("invalid zkv address index"))?;
