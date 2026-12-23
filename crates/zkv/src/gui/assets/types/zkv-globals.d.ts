@@ -440,6 +440,7 @@ declare global {
       network?: string | null,
     ) => string;
     currencyFor: (network?: string | null) => string;
+    saplingDeprecated: (db?: { pool?: string | null; network?: string | null } | null) => boolean;
     // Platform helpers (chrome): is this macOS, and the command-modifier label
     // (⌘ on macOS, Ctrl elsewhere) used in keyboard-shortcut hints.
     IS_MAC: boolean;

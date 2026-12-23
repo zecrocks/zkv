@@ -49,6 +49,12 @@ const DbAddr = ({ address }: { address: string }) => {
 const currencyFor = (network?: string | null) => network === 'testnet' ? 'TAZ' : 'ZEC';
 window.currencyFor = currencyFor;
 
+// True for a database in the Sapling pool, which NU8 closed to new value.
+// Regtest never schedules NU8, so its Sapling databases are unaffected.
+const saplingDeprecated = (db?: { pool?: string | null; network?: string | null } | null) =>
+  !!db && db.pool === 'sapling' && db.network !== 'regtest';
+window.saplingDeprecated = saplingDeprecated;
+
 // Exact base-unit amount → ZEC/TAZ string (8 dp, trailing zeros trimmed to >= 5 dp).
 const formatZats = (zats: number | null | undefined, network?: string | null) => {
   if (zats == null) return '—';

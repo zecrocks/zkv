@@ -276,6 +276,28 @@ const FirstSyncPanel = ({ detail, chainTip }) => {
     )
   ))));
 };
+const SaplingBanner = ({ detail, isAdmin }) => {
+  if (!window.saplingDeprecated(detail)) return null;
+  return /* @__PURE__ */ React.createElement(
+    "div",
+    {
+      role: "note",
+      style: {
+        display: "flex",
+        alignItems: "flex-start",
+        gap: 10,
+        padding: "10px 16px",
+        background: "rgba(245, 158, 11, 0.12)",
+        borderBottom: "1px solid var(--border-1)",
+        color: "var(--fg-2)",
+        fontSize: 12.5,
+        lineHeight: 1.5
+      }
+    },
+    /* @__PURE__ */ React.createElement(Icon, { name: "alert-triangle", size: 15, color: "var(--amber-400)", style: { flexShrink: 0, marginTop: 2 } }),
+    /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("strong", { style: { color: "var(--fg-1)" } }, "This database uses Zcash's deprecated Sapling pool."), " ", isAdmin ? "You can keep writing with the funds it already holds, but Zcash no longer lets new funds into Sapling, so you may not be able to top it up. To keep writing long term, create a new database and copy your keys over." : "You can still read it, but its owner may not be able to add funds for future updates.")
+  );
+};
 const KeyList = ({
   db,
   detail,
@@ -335,7 +357,7 @@ const KeyList = ({
     window.addEventListener("click", close);
     return () => window.removeEventListener("click", close);
   }, [menuIdx]);
-  return /* @__PURE__ */ React.createElement("div", { className: "main" }, /* @__PURE__ */ React.createElement("div", { className: "main-toolbar" }, tab !== "roles" && /* @__PURE__ */ React.createElement("div", { className: "kv-filter", style: { position: "relative" } }, /* @__PURE__ */ React.createElement(Icon, { name: "search", size: 12, style: { position: "absolute", left: 9, top: 8, color: "var(--fg-3)" } }), /* @__PURE__ */ React.createElement(
+  return /* @__PURE__ */ React.createElement("div", { className: "main" }, /* @__PURE__ */ React.createElement(SaplingBanner, { detail, isAdmin }), /* @__PURE__ */ React.createElement("div", { className: "main-toolbar" }, tab !== "roles" && /* @__PURE__ */ React.createElement("div", { className: "kv-filter", style: { position: "relative" } }, /* @__PURE__ */ React.createElement(Icon, { name: "search", size: 12, style: { position: "absolute", left: 9, top: 8, color: "var(--fg-3)" } }), /* @__PURE__ */ React.createElement(
     "input",
     {
       className: "input",

@@ -470,6 +470,38 @@ const FirstSyncPanel = ({ detail, chainTip }: any) => {
   );
 };
 
+// Persistent notice above a Sapling database. Since NU8 no new value can enter
+// the Sapling pool (ZIP 219): its existing balance still pays for writes (change
+// stays in the pool) and reads are unaffected, but a top-up only works from
+// funds that are already in Sapling. Not dismissible: it stays true.
+const SaplingBanner = ({ detail, isAdmin }: { detail: DbDetail | null; isAdmin: boolean }) => {
+  if (!window.saplingDeprecated(detail)) return null;
+  return (
+    <div
+      role="note"
+      style={{
+        display: "flex",
+        alignItems: "flex-start",
+        gap: 10,
+        padding: "10px 16px",
+        background: "rgba(245, 158, 11, 0.12)",
+        borderBottom: "1px solid var(--border-1)",
+        color: "var(--fg-2)",
+        fontSize: 12.5,
+        lineHeight: 1.5,
+      }}
+    >
+      <Icon name="alert-triangle" size={15} color="var(--amber-400)" style={{ flexShrink: 0, marginTop: 2 }} />
+      <div>
+        <strong style={{ color: "var(--fg-1)" }}>This database uses Zcash's deprecated Sapling pool.</strong>{" "}
+        {isAdmin
+          ? "You can keep writing with the funds it already holds, but Zcash no longer lets new funds into Sapling, so you may not be able to top it up. To keep writing long term, create a new database and copy your keys over."
+          : "You can still read it, but its owner may not be able to add funds for future updates."}
+      </div>
+    </div>
+  );
+};
+
 // ============ KEY LIST ============
 const KeyList = ({
   db,
@@ -534,6 +566,7 @@ const KeyList = ({
 
   return (
     <div className="main">
+      <SaplingBanner detail={detail} isAdmin={isAdmin} />
       <div className="main-toolbar">
         {tab !== "roles" && (
           <div className="kv-filter" style={{ position: "relative" }}>

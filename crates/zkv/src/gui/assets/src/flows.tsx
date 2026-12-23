@@ -98,6 +98,8 @@ const DepositModal = ({ db, onClose, onCopy, onInited }: {
   onInited?: () => void;
 }) => {
   const addr = db && db.funding_address;
+  // The faucet pays from another pool, so it cannot fund a Sapling database.
+  const saplingClosed = window.saplingDeprecated(db);
   const cur = window.currencyFor(db && db.network);
   const feeAmt = window.formatZats(10000, db && db.network);
   // idle | requesting | done | retry | outdated. The faucet call is proxied
@@ -127,7 +129,7 @@ const DepositModal = ({ db, onClose, onCopy, onInited }: {
   // testnet database can initialize. idle | requesting | retry | outdated. On
   // success we don't relabel: onInited tears the modal down and moves to the
   // waiting-for-INIT view.
-  const showInitFaucet = !!(addr && db.network === "testnet" && db.init === "uninitialized");
+  const showInitFaucet = !!(addr && !saplingClosed && db.network === "testnet" && db.init === "uninitialized");
   const [initState, setInitState] = React.useState("idle");
   const initViaFaucet = async () => {
     setInitState("requesting");
@@ -167,6 +169,15 @@ const DepositModal = ({ db, onClose, onCopy, onInited }: {
           </button>
         </div>
         <div className="modal-body">
+          {addr && saplingClosed && (
+            <div className="callout-flow warn" style={{ marginBottom: 16 }}>
+              <Icon name="alert-triangle" size={16} color="var(--amber-400)" />
+              <div>
+                <strong>Sapling is deprecated.</strong> Only funds already in the Sapling pool can be sent
+                here. Payments from any other pool will be rejected.
+              </div>
+            </div>
+          )}
           {addr ? (
             <>
               <div className="qr-card" style={{ margin: "0 auto", maxWidth: 300, border: "none", background: "transparent", padding: 0 }}>
@@ -212,7 +223,7 @@ const DepositModal = ({ db, onClose, onCopy, onInited }: {
                 <Icon name="rocket" className="icon" /> {initLabel}
               </button>
             )}
-            {addr && db.network !== "mainnet" && (
+            {addr && !saplingClosed && db.network !== "mainnet" && (
               <button
                 className="btn secondary"
                 onClick={requestFaucet}

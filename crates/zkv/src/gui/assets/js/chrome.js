@@ -33,6 +33,8 @@ const DbAddr = ({ address }) => {
 };
 const currencyFor = (network) => network === "testnet" ? "TAZ" : "ZEC";
 window.currencyFor = currencyFor;
+const saplingDeprecated = (db) => !!db && db.pool === "sapling" && db.network !== "regtest";
+window.saplingDeprecated = saplingDeprecated;
 const formatZats = (zats, network) => {
   if (zats == null) return "\u2014";
   const zec = (Number(zats) / 1e8).toFixed(8).replace(/0+$/, "").replace(/\.$/, ".0");
