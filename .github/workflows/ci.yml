@@ -25,6 +25,17 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # The Zakura 7.0 stack's clippy + test artifacts fill the Linux runner's
+      # disk before cargo-deny runs ("No space left on device"). Drop the
+      # preinstalled SDKs this job never uses (Android, .NET, GHC, CodeQL).
+      - name: free disk space
+        if: runner.os == 'Linux'
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
