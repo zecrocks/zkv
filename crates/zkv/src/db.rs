@@ -434,6 +434,9 @@ pub struct Database {
     /// `keys.toml`); and a handle that performs several writes should share
     /// one node rather than paying a startup each time.
     engine: tokio::sync::OnceCell<crate::engine::EngineRef>,
+    /// The database whose key signs this handle's writes and whose wallet pays
+    /// for them, when that is not this one. See [`Database::signing_as`].
+    signer: Option<Box<Database>>,
 }
 
 /// How long a one-shot command contributes to a converting database's shared
@@ -458,7 +461,71 @@ impl Database {
             conn,
             busy_wait: Some(crate::engine::DEFAULT_BUSY_WAIT),
             engine: tokio::sync::OnceCell::new(),
+            signer: None,
         })
+    }
+
+    /// Write to this database as a delegated signer: another local admin
+    /// database, named `signer`, signs every write and pays its fee.
+    ///
+    /// This is how a key other than the root writes. An owner grants the
+    /// signer's root key (its [`Database::signer`] `zkvid1...`) with
+    /// [`Database::grant_writer`] or [`Database::grant_owner`], and the
+    /// delegated machine then holds only the signer's seed: a small funding
+    /// wallet, revocable with one `WRITERDEL`, while this database's own seed
+    /// stays offline. This database can be watch-only, which is the usual case.
+    ///
+    /// Reads are unchanged and still come from this database. The write path
+    /// syncs this database (for the replay versions and the registry) and the
+    /// signer (for its notes) before signing, checks the grant against this
+    /// database's replayed registry, and records the write in this database's
+    /// `pending.toml`.
+    ///
+    /// Returns [`ZkvError::WatchOnly`] if `signer` holds no seed, and
+    /// [`ZkvError::Other`] if it is on another network or is this database.
+    ///
+    /// ```no_run
+    /// use zkv::{db::Database, remote::ConnectionArgs};
+    /// # async fn run() -> Result<(), zkv::db::ZkvError> {
+    /// let registry = Database::open("overpay-registry", ConnectionArgs::default())?
+    ///     .signing_as("publisher")?;
+    /// registry.set("item/42", "{\"v\":1}").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn signing_as(mut self, signer: &str) -> Result<Self> {
+        if signer == self.name {
+            return Err(ZkvError::Other(anyhow::anyhow!(
+                "{signer:?} is this database; a delegated signer must be another database"
+            )));
+        }
+        let signer_db = Database::open(signer, self.conn.clone())?;
+        if signer_db.cfg.role != Role::Admin {
+            return Err(ZkvError::WatchOnly);
+        }
+        if signer_db.cfg.network != self.cfg.network {
+            return Err(ZkvError::Other(anyhow::anyhow!(
+                "{signer:?} is a {:?} database and {:?} is a {:?} one; a signer must be on the \
+                 same network as the database it writes to",
+                signer_db.cfg.network,
+                self.name,
+                self.cfg.network,
+            )));
+        }
+        self.signer = Some(Box::new(signer_db));
+        Ok(self)
+    }
+
+    /// The name of the database that signs this handle's writes: the one set
+    /// with [`Database::signing_as`], or this database itself.
+    pub fn signing_database(&self) -> &str {
+        self.signer.as_deref().map_or(&self.name, |s| &s.name)
+    }
+
+    /// Whether this handle can sign writes: it has a delegated signer, or this
+    /// database holds its own seed.
+    pub fn can_sign(&self) -> bool {
+        self.signer.is_some() || self.cfg.role == Role::Admin
     }
 
     /// Generate a fresh 24-word BIP-39 recovery phrase without creating any
@@ -1298,22 +1365,29 @@ impl Database {
     /// broadcasting happen on separate machines. The wire form is
     /// picked via [`Op::set_for_value`].
     pub fn prepare_set(&self, key: &str, value: &str) -> Result<PreparedWrite> {
-        self.require_admin()?;
-        prepare(&self.name, Op::set_for_value(value), key, Some(value)).map_err(map_write_error)
+        self.require_signer()?;
+        prepare(
+            &self.name,
+            self.signer_name(),
+            Op::set_for_value(value),
+            key,
+            Some(value),
+        )
+        .map_err(map_write_error)
     }
 
     /// Same as [`Database::prepare_set`] but always uses the length-framed
     /// `SETL` wire form (rather than letting [`Op::set_for_value`] pick). The
     /// GUI Reference builder uses this for the dedicated SETL opcode page.
     pub fn prepare_setl(&self, key: &str, value: &str) -> Result<PreparedWrite> {
-        self.require_admin()?;
-        prepare(&self.name, Op::SetL, key, Some(value)).map_err(map_write_error)
+        self.require_signer()?;
+        prepare(&self.name, self.signer_name(), Op::SetL, key, Some(value)).map_err(map_write_error)
     }
 
     /// Same as [`Database::prepare_set`] but for DEL.
     pub fn prepare_del(&self, key: &str) -> Result<PreparedWrite> {
-        self.require_admin()?;
-        prepare(&self.name, Op::Del, key, None).map_err(map_write_error)
+        self.require_signer()?;
+        prepare(&self.name, self.signer_name(), Op::Del, key, None).map_err(map_write_error)
     }
 
     /// Sign + build the INIT memo into a [`PreparedWrite`] without
@@ -1432,9 +1506,16 @@ impl Database {
         target: &str,
         scope: Option<&Scope>,
     ) -> Result<PreparedWrite> {
-        self.require_admin()?;
+        self.require_signer()?;
         let scope_str = scope.map(Scope::to_wire);
-        prepare_management(&self.name, op, target, scope_str.as_deref()).map_err(map_write_error)
+        prepare_management(
+            &self.name,
+            self.signer_name(),
+            op,
+            target,
+            scope_str.as_deref(),
+        )
+        .map_err(map_write_error)
     }
 
     async fn do_manage(
@@ -1444,11 +1525,18 @@ impl Database {
         target: &str,
         scope: Option<String>,
     ) -> Result<String> {
-        self.require_admin()?;
-        let engine = self.engine().await?;
-        let out = manage_and_broadcast(&self.name, engine, no_sync, op, target, scope.as_deref())
-            .await
-            .map_err(map_write_error);
+        let engine = self.write_engine(no_sync).await?;
+        let out = manage_and_broadcast(
+            &self.name,
+            self.signer_name(),
+            engine,
+            no_sync,
+            op,
+            target,
+            scope.as_deref(),
+        )
+        .await
+        .map_err(map_write_error);
         out
     }
 
@@ -1459,16 +1547,23 @@ impl Database {
         key: &str,
         value: Option<&str>,
     ) -> Result<String> {
-        self.require_admin()?;
-        let engine = self.engine().await?;
-        let out = write_and_broadcast(&self.name, engine, no_sync, op, key, value)
-            .await
-            .map_err(map_write_error);
+        let engine = self.write_engine(no_sync).await?;
+        let out = write_and_broadcast(
+            &self.name,
+            self.signer_name(),
+            engine,
+            no_sync,
+            op,
+            key,
+            value,
+        )
+        .await
+        .map_err(map_write_error);
         out
     }
 
     async fn do_write_many(&self, no_sync: bool, ops: &[WriteOp]) -> Result<String> {
-        self.require_admin()?;
+        self.require_signer()?;
         if ops.is_empty() {
             return Err(ZkvError::Other(anyhow::anyhow!(
                 "write_many: empty batch (nothing to write)"
@@ -1491,8 +1586,8 @@ impl Database {
                 },
             })
             .collect();
-        let engine = self.engine().await?;
-        let out = write_many_and_broadcast(&self.name, engine, no_sync, &items)
+        let engine = self.write_engine(no_sync).await?;
+        let out = write_many_and_broadcast(&self.name, self.signer_name(), engine, no_sync, &items)
             .await
             .map_err(map_write_error);
         out
@@ -1614,6 +1709,43 @@ impl Database {
             return Err(ZkvError::WatchOnly);
         }
         Ok(())
+    }
+
+    /// [`Database::require_admin`] for the key that will sign: the delegated
+    /// signer's when there is one, this database's otherwise.
+    fn require_signer(&self) -> Result<()> {
+        match &self.signer {
+            Some(s) => s.require_admin(),
+            None => self.require_admin(),
+        }
+    }
+
+    /// The delegated signer's name, for the internal write path (`None` means
+    /// this database signs for itself).
+    fn signer_name(&self) -> Option<&str> {
+        self.signer.as_deref().map(|s| s.name.as_str())
+    }
+
+    /// The engine a write is shipped through, after the sync the write needs.
+    ///
+    /// Without a delegated signer that is this database's own engine, and the
+    /// internal write path syncs it. With one, the spend is the signer's, so
+    /// its engine ships (and is synced by the write path, which keeps its note
+    /// selection current), while this database is synced here: the versions a
+    /// write signs over and the grant it is checked against both come from
+    /// this database's replayed state. The tolerance is `None` so the sync is
+    /// never skipped, as for a root write.
+    async fn write_engine(&self, no_sync: bool) -> Result<&crate::engine::EngineRef> {
+        self.require_signer()?;
+        match &self.signer {
+            None => self.engine().await,
+            Some(signer) => {
+                if !no_sync {
+                    self.sync_through_engine(None, None).await?;
+                }
+                signer.engine().await
+            }
+        }
     }
 }
 

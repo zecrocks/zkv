@@ -27,6 +27,7 @@ pub(crate) mod set;
 pub(crate) mod shallow;
 pub(crate) mod show;
 pub(crate) mod sign;
+pub(crate) mod signer_args;
 pub(crate) mod sync;
 pub(crate) mod use_db;
 pub(crate) mod verify;

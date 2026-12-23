@@ -27,7 +27,9 @@
 //!  4. `history`: the append-only signed log (INIT genesis entry, every
 //!     write verified, creator attribution).
 //!  5. roles: WRITERADD/WRITERDEL management memos against a second
-//!     database's key, registry + revocation tombstone.
+//!     database's key, registry + revocation tombstone; between the two, that
+//!     database writes with `--as` (its key, its funds), is attributed in
+//!     history, and is refused out of scope and after revocation.
 //!  6. watch-only replica from the address alone reads the same state; a
 //!     duplicate import is refused.
 //!  7. shallow (db-less) read of the same key from the bare address.
@@ -239,7 +241,7 @@ async fn regtest_kv_lifecycle() {
     // fresh block first: creating a database pins a birthday against the tip
     // and refuses a tip older than TIP_MAX_AGE (5 minutes).
     zebrad.generate_blocks(1).await.expect("freshen tip");
-    let (delegate_addr, _) = zkv.create_db(DELEGATE).expect("create delegate db");
+    let (delegate_addr, delegate_funding_ua) = zkv.create_db(DELEGATE).expect("create delegate db");
     let delegate_key = zkv.inspect_json(&delegate_addr).expect("inspect delegate")["signing_key"]
         .as_str()
         .expect("delegate signing key")
@@ -274,6 +276,56 @@ async fn regtest_kv_lifecycle() {
     )
     .await;
 
+    // Writer mode: the delegate writes to DB with its own key and its own
+    // funds (`--as`), so DB's seed is never used. Readers must attribute the
+    // write to the delegate, not the creator.
+    stack
+        .fund(&delegate_funding_ua, FUND_ZATOSHIS)
+        .await
+        .expect("fund the delegate's wallet");
+    zebrad
+        .generate_blocks(CONFIRM_BLOCKS)
+        .await
+        .expect("confirm the delegate's funds");
+    let delegated_txid = zkv
+        .ok_online(
+            Some(DB),
+            &["set", "delegated", "by-writer", "--as", DELEGATE],
+        )
+        .expect("set --as delegate")
+        .trim()
+        .to_owned();
+    assert_eq!(
+        delegated_txid.len(),
+        64,
+        "expected a txid, got {delegated_txid:?}"
+    );
+    zebrad.generate_blocks(CONFIRM_BLOCKS).await.expect("mine");
+    wait_for_value(&zkv, DB, "delegated", Some("by-writer")).await;
+    let history = zkv
+        .history_json(DB, 1)
+        .expect("history after delegated write");
+    let delegated = history["entries"]
+        .as_array()
+        .expect("history entries")
+        .iter()
+        .find(|e| e["key"] == "delegated")
+        .expect("the delegated write in history")
+        .clone();
+    assert_eq!(delegated["signer"], delegate_key.as_str(), "{delegated}");
+    assert_eq!(delegated["verified"].as_bool(), Some(true), "{delegated}");
+    // The grant is CREATE,UPDATE: a delete is out of scope, and the write path
+    // refuses it before paying for a memo readers would drop.
+    let out_of_scope = zkv
+        .run_online(Some(DB), &["del", "delegated", "--as", DELEGATE])
+        .expect("spawn out-of-scope del");
+    assert!(
+        !out_of_scope.status_ok && out_of_scope.stderr.contains("not authorized"),
+        "an out-of-scope delegated DEL must be refused, got ok={} stderr:\n{}",
+        out_of_scope.status_ok,
+        out_of_scope.stderr
+    );
+
     zkv.ok_online(Some(DB), &["roles", "writer", "remove", &delegate_key])
         .expect("roles writer remove");
     zebrad.generate_blocks(CONFIRM_BLOCKS).await.expect("mine");
@@ -293,6 +345,15 @@ async fn regtest_kv_lifecycle() {
         "writer revocation + tombstone visible in roles",
     )
     .await;
+    let revoked = zkv
+        .run_online(Some(DB), &["set", "delegated", "again", "--as", DELEGATE])
+        .expect("spawn revoked set");
+    assert!(
+        !revoked.status_ok && revoked.stderr.contains("not authorized"),
+        "a revoked writer's write must be refused, got ok={} stderr:\n{}",
+        revoked.status_ok,
+        revoked.stderr
+    );
 
     // ---- Phase 6: watch-only replica from the address alone ------------------------
     // A separate zkv home plays the independent reader: it holds no seed and

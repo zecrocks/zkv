@@ -1,6 +1,10 @@
 use clap::{Args, Subcommand};
 
-use crate::{commands::connection_args::ConnectionCliArgs, data::resolve_db, db::Database, ui};
+use crate::{
+    commands::{connection_args::ConnectionCliArgs, signer_args::SignerArgs},
+    data::resolve_db,
+    ui,
+};
 
 /// `zkv roles owner <add|remove> <pubkey>`: manage database owners.
 ///
@@ -28,6 +32,9 @@ struct OwnerArgs {
 
     #[command(flatten)]
     connection: ConnectionCliArgs,
+
+    #[command(flatten)]
+    signer: SignerArgs,
 }
 
 impl Command {
@@ -38,7 +45,7 @@ impl Command {
         };
         let name = resolve_db(db.as_deref())?;
         let connection = args.connection.into_inner();
-        let database = Database::open(&name, connection)?;
+        let database = args.signer.open(&name, connection)?;
         ui::arrow(format!(
             "{} {}  {}",
             ui::bold(verb),

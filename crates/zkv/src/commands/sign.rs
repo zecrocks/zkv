@@ -20,6 +20,12 @@ use crate::{
 pub(crate) struct Command {
     #[command(subcommand)]
     action: Action,
+
+    /// Sign with another local admin database's key instead of this
+    /// database's own (see `zkv set --as`). The signer's root key must hold
+    /// an owner or writer grant here.
+    #[arg(long = "as", value_name = "SIGNER_DB", global = true)]
+    signer: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -85,18 +91,21 @@ enum WriterAction {
 impl Command {
     pub(crate) fn run(self, db: Option<String>) -> anyhow::Result<()> {
         let name = resolve_db(db.as_deref())?;
+        let signer = self.signer.as_deref();
         match self.action {
             Action::Set(a) => {
                 // Auto-promote to SETL for empty / newline-containing values;
                 // see `commands/set.rs` for the rationale.
                 let op = Op::set_for_value(&a.value);
-                write_and_print(&name, op, &a.key, Some(&a.value))
+                write_and_print(&name, signer, op, &a.key, Some(&a.value))
             }
-            Action::Del(a) => write_and_print(&name, Op::Del, &a.key, None),
+            Action::Del(a) => write_and_print(&name, signer, Op::Del, &a.key, None),
             Action::Owner(o) => match o.action {
-                OwnerAction::Add { pubkey } => manage_and_print(&name, Op::OwnerAdd, &pubkey, None),
+                OwnerAction::Add { pubkey } => {
+                    manage_and_print(&name, signer, Op::OwnerAdd, &pubkey, None)
+                }
                 OwnerAction::Remove { pubkey } => {
-                    manage_and_print(&name, Op::OwnerDel, &pubkey, None)
+                    manage_and_print(&name, signer, Op::OwnerDel, &pubkey, None)
                 }
             },
             Action::Writer(w) => match w.action {
@@ -107,13 +116,19 @@ impl Command {
                              CREATE,UPDATE,DESTROY"
                         )
                     })?;
-                    manage_and_print(&name, Op::WriterAdd, &pubkey, Some(&scope.to_wire()))
+                    manage_and_print(
+                        &name,
+                        signer,
+                        Op::WriterAdd,
+                        &pubkey,
+                        Some(&scope.to_wire()),
+                    )
                 }
                 WriterAction::Remove { pubkey } => {
-                    manage_and_print(&name, Op::WriterDel, &pubkey, None)
+                    manage_and_print(&name, signer, Op::WriterDel, &pubkey, None)
                 }
             },
-            Action::Finalize => manage_and_print(&name, Op::Finalize, "", None),
+            Action::Finalize => manage_and_print(&name, signer, Op::Finalize, "", None),
         }
     }
 }

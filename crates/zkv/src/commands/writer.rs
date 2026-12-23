@@ -1,9 +1,9 @@
 use clap::{Args, Subcommand};
 
 use crate::{
-    commands::connection_args::ConnectionCliArgs,
+    commands::{connection_args::ConnectionCliArgs, signer_args::SignerArgs},
     data::resolve_db,
-    db::{Database, Scope},
+    db::Scope,
     ui,
 };
 
@@ -39,6 +39,9 @@ struct AddArgs {
 
     #[command(flatten)]
     connection: ConnectionCliArgs,
+
+    #[command(flatten)]
+    signer: SignerArgs,
 }
 
 #[derive(Debug, Args)]
@@ -48,6 +51,9 @@ struct RemoveArgs {
 
     #[command(flatten)]
     connection: ConnectionCliArgs,
+
+    #[command(flatten)]
+    signer: SignerArgs,
 }
 
 impl Command {
@@ -62,7 +68,7 @@ impl Command {
                         a.scope,
                     )
                 })?;
-                let database = Database::open(&name, a.connection.into_inner())?;
+                let database = a.signer.open(&name, a.connection.into_inner())?;
                 ui::arrow(format!(
                     "{} {} [{}]  {}",
                     ui::bold("WRITERADD"),
@@ -75,7 +81,7 @@ impl Command {
                 println!("{txid}");
             }
             Action::Remove(a) => {
-                let database = Database::open(&name, a.connection.into_inner())?;
+                let database = a.signer.open(&name, a.connection.into_inner())?;
                 ui::arrow(format!(
                     "{} {}  {}",
                     ui::bold("WRITERDEL"),

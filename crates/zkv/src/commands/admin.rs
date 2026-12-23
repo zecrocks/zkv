@@ -1,6 +1,10 @@
 use clap::{Args, Subcommand};
 
-use crate::{commands::connection_args::ConnectionCliArgs, data::resolve_db, db::Database, ui};
+use crate::{
+    commands::{connection_args::ConnectionCliArgs, signer_args::SignerArgs},
+    data::resolve_db,
+    ui,
+};
 
 /// `zkv admin <action>`: owner-only database-administration actions.
 ///
@@ -32,6 +36,9 @@ struct FinalizeArgs {
 
     #[command(flatten)]
     connection: ConnectionCliArgs,
+
+    #[command(flatten)]
+    signer: SignerArgs,
 }
 
 impl Command {
@@ -48,7 +55,7 @@ impl FinalizeArgs {
     async fn run(self, db: Option<String>) -> anyhow::Result<()> {
         let name = resolve_db(db.as_deref())?;
         let connection = self.connection.into_inner();
-        let database = Database::open(&name, connection)?;
+        let database = self.signer.open(&name, connection)?;
 
         if !self.yes {
             ui::warn(format!(

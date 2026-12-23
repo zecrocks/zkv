@@ -175,6 +175,20 @@ removed). Writers write only within their scope: `CREATE` (new key), `UPDATE`
 there is no read capability. Authorization is enforced independently by every
 reader via replay (no central server); the write path also pre-checks it.
 
+**Writing as a delegated key.** A writer or second owner is another local admin
+database: its root key (`zkvid1…`, from `zkv inspect`) is what an owner grants,
+and `--as <that-db>` makes it sign and pay for a write to this one:
+
+```
+zkv --db registry roles writer add zkvid1… CREATE,UPDATE   # on the owner's machine
+zkv --db registry set item/42 '{"v":1}' --as publisher      # on the writer's machine
+```
+
+The target can be watch-only, so the hot machine holds only a small funding
+wallet's seed; losing it costs one `roles writer remove`. `--as` works on `set`,
+`del`, `sign`, `roles owner|writer` and `admin finalize`; in the library it is
+`Database::signing_as`.
+
 **Read.** Filter memos to the UFVK and the database's pool, drop bad signatures,
 sort by `(mined_height, txid, output_index)`, replay SET/DEL into a map, but
 only after the first valid INIT at the caller's confirmation depth. No INIT →

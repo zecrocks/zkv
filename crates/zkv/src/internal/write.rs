@@ -72,12 +72,12 @@ impl std::fmt::Display for WriteError {
             }
             WriteError::UnauthorizedData { op, key } => write!(
                 f,
-                "this database's signing key is not authorized to {op} {key:?} \
+                "the signing key is not authorized to {op} {key:?} \
                  (no owner/writer entry, or out of scope)",
             ),
             WriteError::OwnerOnly { op } => write!(
                 f,
-                "only an owner can run {op}; this database's signing key is not an owner",
+                "only an owner can run {op}; the signing key is not an owner",
             ),
             WriteError::NotInitialized { db } => write!(
                 f,
@@ -163,18 +163,53 @@ struct Prep {
     sk: secp256k1::SecretKey,
 }
 
-fn prepare_common(db_name: &str) -> anyhow::Result<Prep> {
+fn prepare_common(db_name: &str, signer: Option<&str>) -> anyhow::Result<Prep> {
     let cfg = WalletConfig::read(db_name)?;
-    if cfg.role != Role::Admin {
+    let signer = signer.filter(|s| *s != db_name);
+    let Some(signer) = signer else {
+        if cfg.role != Role::Admin {
+            anyhow::bail!(WriteError::WatchOnly {
+                db: db_name.to_owned(),
+            });
+        }
+        let keys = account_keys(&cfg, db_name)?;
+        let account_index = keys
+            .account_index
+            .ok_or_else(|| anyhow!("watch-only account can't sign"))?;
+        let sk = signing_key(&cfg, account_index)?;
+        return Ok(Prep {
+            zkv_addr: keys.zkv_addr,
+            receiver_hex: keys.receiver_hex,
+            recipient_ua: keys.recipient_ua,
+            sk,
+        });
+    };
+    // Writing as another database: the target supplies the receiver, the
+    // address and the recipient UA (it may well be watch-only), and the
+    // signer supplies the key. The signer's key is its own root key, the
+    // `zkvid1...` an owner of the target granted with `roles writer add` or
+    // `roles owner add`; whether that grant exists is checked by the caller
+    // against the target's replayed registry, exactly as for a root write.
+    let keys = account_keys(&cfg, db_name)?;
+    let signer_cfg = WalletConfig::read(signer)?;
+    if signer_cfg.role != Role::Admin {
         anyhow::bail!(WriteError::WatchOnly {
-            db: db_name.to_owned(),
+            db: signer.to_owned(),
         });
     }
-    let keys = account_keys(&cfg, db_name)?;
-    let account_index = keys
+    if signer_cfg.network != cfg.network {
+        anyhow::bail!(
+            "{signer:?} is a {:?} database and {db_name:?} is a {:?} one; a signer must be on the \
+             same network as the database it writes to",
+            signer_cfg.network,
+            cfg.network,
+        );
+    }
+    let signer_keys = account_keys(&signer_cfg, signer)?;
+    let account_index = signer_keys
         .account_index
         .ok_or_else(|| anyhow!("watch-only account can't sign"))?;
-    let sk = signing_key(&cfg, account_index)?;
+    let sk = signing_key(&signer_cfg, account_index)?;
     Ok(Prep {
         zkv_addr: keys.zkv_addr,
         receiver_hex: keys.receiver_hex,
@@ -223,15 +258,16 @@ const MGMT_OPS: &[&str] = &["OWNERADD", "OWNERDEL", "WRITERADD", "WRITERDEL"];
 /// Build a single zero-value memo output (the unit of a zkv write). Shared by
 /// the single-write path ([`build_request`]) and the batch path
 /// ([`prepare_batch`]), which collects many of these into one request.
-fn build_payment(recipient_ua: &str, memo_text: &str) -> anyhow::Result<Payment> {
+fn build_payment(recipient_ua: &str, memo_text: &str, value: Zatoshis) -> anyhow::Result<Payment> {
     let recipient =
         ZcashAddress::from_str(recipient_ua).map_err(|e| anyhow!("bad recipient UA: {e}"))?;
     Payment::new(
         recipient,
-        // Memo-only write: a zero-value shielded output (in the database's
-        // pool). Zcash imposes no dust threshold on shielded outputs, so the
-        // tx only ever costs the fee.
-        Some(Zatoshis::ZERO),
+        // An ordinary write is memo-only: a zero-value shielded output (in the
+        // database's pool). Zcash imposes no dust threshold on shielded
+        // outputs, so the tx only ever costs the fee. The value is a parameter
+        // so a write that must carry ZEC to the database can say so.
+        Some(value),
         Some(MemoBytes::from(Memo::from_str(memo_text)?)),
         None,
         None,
@@ -241,7 +277,7 @@ fn build_payment(recipient_ua: &str, memo_text: &str) -> anyhow::Result<Payment>
 }
 
 fn build_request(recipient_ua: &str, memo_text: &str) -> anyhow::Result<TransactionRequest> {
-    let payment = build_payment(recipient_ua, memo_text)?;
+    let payment = build_payment(recipient_ua, memo_text, Zatoshis::ZERO)?;
     TransactionRequest::new(vec![payment]).map_err(|e| anyhow!("bad tx request: {e}"))
 }
 
@@ -251,6 +287,7 @@ fn build_request(recipient_ua: &str, memo_text: &str) -> anyhow::Result<Transact
 /// to perform `op` on `key`. Does NOT broadcast.
 pub fn prepare(
     db_name: &str,
+    signer: Option<&str>,
     op: Op,
     key: &str,
     value: Option<&str>,
@@ -263,7 +300,7 @@ pub fn prepare(
     ensure_not_finalized(db_name, result.finalized)?;
     ensure_client_supported(&result.version)?;
 
-    let mut prep = prepare_common(db_name)?;
+    let mut prep = prepare_common(db_name, signer)?;
     // Authorization pre-check: refuse to broadcast a data write that readers
     // would drop. Owners may write anything; writers are gated by scope and
     // the create-vs-update distinction (judged against confirmed state).
@@ -390,7 +427,11 @@ pub struct PreparedBatch {
 /// version-write gates as [`prepare`], checked once for the whole batch. Bails
 /// on an empty batch or if this signing key lacks authority for any op. Does NOT
 /// broadcast.
-pub fn prepare_batch(db_name: &str, ops: &[BatchItem<'_>]) -> anyhow::Result<PreparedBatch> {
+pub fn prepare_batch(
+    db_name: &str,
+    signer: Option<&str>,
+    ops: &[BatchItem<'_>],
+) -> anyhow::Result<PreparedBatch> {
     if ops.is_empty() {
         anyhow::bail!("empty batch: nothing to write");
     }
@@ -400,7 +441,7 @@ pub fn prepare_batch(db_name: &str, ops: &[BatchItem<'_>]) -> anyhow::Result<Pre
     ensure_not_finalized(db_name, result.finalized)?;
     ensure_client_supported(&result.version)?;
 
-    let mut prep = prepare_common(db_name)?;
+    let mut prep = prepare_common(db_name, signer)?;
     let signer_hex = pubkey_bech32(&crate::internal::protocol::pubkey_of(&prep.sk));
 
     // Base version per distinct key (confirmed count + in-flight txids). Memoize
@@ -456,7 +497,11 @@ pub fn prepare_batch(db_name: &str, ops: &[BatchItem<'_>]) -> anyhow::Result<Pre
             Memo::Text(t) => t.to_string(),
             _ => unreachable!("we just built a text memo"),
         };
-        payments.push(build_payment(&prep.recipient_ua, &memo_text)?);
+        payments.push(build_payment(
+            &prep.recipient_ua,
+            &memo_text,
+            Zatoshis::ZERO,
+        )?);
         memo_texts.push(memo_text);
         plan_ops.push((item.op, item.key, item.value));
     }
@@ -481,6 +526,7 @@ pub fn prepare_batch(db_name: &str, ops: &[BatchItem<'_>]) -> anyhow::Result<Pre
 /// not a current owner. Does NOT broadcast.
 pub fn prepare_management(
     db_name: &str,
+    signer: Option<&str>,
     op: Op,
     target: &str,
     scope: Option<&str>,
@@ -491,7 +537,7 @@ pub fn prepare_management(
     ensure_not_finalized(db_name, result.finalized)?;
     ensure_client_supported(&result.version)?;
 
-    let mut prep = prepare_common(db_name)?;
+    let mut prep = prepare_common(db_name, signer)?;
     let signer_hex = pubkey_bech32(&crate::internal::protocol::pubkey_of(&prep.sk));
     if !result.auth.is_owner(&signer_hex) {
         anyhow::bail!(WriteError::OwnerOnly {
@@ -601,7 +647,7 @@ fn ensure_client_supported(version: &VersionState) -> anyhow::Result<()> {
 /// broadcast. The caller is responsible for not double-broadcasting; the next
 /// sync will surface the in-flight INIT as `Initializing`.
 pub fn prepare_init(db_name: &str) -> anyhow::Result<PreparedWrite> {
-    let mut prep = prepare_common(db_name)?;
+    let mut prep = prepare_common(db_name, None)?;
     // INIT binds only the receiver; the wire memo still echoes the human address
     // (advisory, unsigned) so `zkv history` can show the database it claims.
     let payload = signed_init_payload(&prep.receiver_hex);
@@ -663,6 +709,7 @@ pub async fn broadcast_init(db_name: &str, engine: &Engine) -> anyhow::Result<St
 /// the returned string).
 pub async fn write_and_broadcast(
     db_name: &str,
+    signer: Option<&str>,
     engine: &Engine,
     no_sync: bool,
     op: Op,
@@ -681,7 +728,7 @@ pub async fn write_and_broadcast(
         crate::internal::sync::prune_pending(db_name);
     }
 
-    let prepared = prepare(db_name, op, key, value)?;
+    let prepared = prepare(db_name, signer, op, key, value)?;
     tracing::debug!(
         zkv_addr = %prepared.zkv_addr,
         recipient_ua = %prepared.recipient_ua,
@@ -691,7 +738,7 @@ pub async fn write_and_broadcast(
     let txid = engine
         .ship(prepared.request)
         .await
-        .map_err(|e| insufficient_from_engine(e, db_name))?;
+        .map_err(|e| insufficient_from_engine(e, signer.unwrap_or(db_name)))?;
     record_pending(db_name, &txid, op, key, value, &prepared.memo_text);
     Ok(txid)
 }
@@ -705,6 +752,7 @@ pub async fn write_and_broadcast(
 /// `merge_pending`'s dedup-by-txid and the read path's per-output scan).
 pub async fn write_many_and_broadcast(
     db_name: &str,
+    signer: Option<&str>,
     engine: &Engine,
     no_sync: bool,
     ops: &[BatchItem<'_>],
@@ -721,7 +769,7 @@ pub async fn write_many_and_broadcast(
         crate::internal::sync::prune_pending(db_name);
     }
 
-    let prepared = prepare_batch(db_name, ops)?;
+    let prepared = prepare_batch(db_name, signer, ops)?;
     tracing::debug!(
         zkv_addr = %prepared.zkv_addr,
         recipient_ua = %prepared.recipient_ua,
@@ -731,7 +779,7 @@ pub async fn write_many_and_broadcast(
     let txid = engine
         .ship(prepared.request)
         .await
-        .map_err(|e| insufficient_from_engine(e, db_name))?;
+        .map_err(|e| insufficient_from_engine(e, signer.unwrap_or(db_name)))?;
     for ((op, key, value), memo_text) in prepared.plan_ops.iter().zip(&prepared.memo_texts) {
         record_pending(db_name, &txid, *op, key, value.as_deref(), memo_text);
     }
@@ -749,6 +797,7 @@ pub async fn write_many_and_broadcast(
 /// a key/value (its effect only shows once confirmed, like any registry op).
 pub async fn manage_and_broadcast(
     db_name: &str,
+    signer: Option<&str>,
     engine: &Engine,
     no_sync: bool,
     op: Op,
@@ -767,7 +816,7 @@ pub async fn manage_and_broadcast(
         crate::internal::sync::prune_pending(db_name);
     }
 
-    let prepared = prepare_management(db_name, op, target, scope)?;
+    let prepared = prepare_management(db_name, signer, op, target, scope)?;
     tracing::debug!(
         zkv_addr = %prepared.zkv_addr,
         recipient_ua = %prepared.recipient_ua,
@@ -777,7 +826,7 @@ pub async fn manage_and_broadcast(
     let txid = engine
         .ship(prepared.request)
         .await
-        .map_err(|e| insufficient_from_engine(e, db_name))?;
+        .map_err(|e| insufficient_from_engine(e, signer.unwrap_or(db_name)))?;
     record_pending(db_name, &txid, op, target, scope, &prepared.memo_text);
     Ok(txid)
 }
@@ -883,11 +932,12 @@ const MIN_WRITE_FEE_ZATS: u64 = 10_000;
 /// broadcast. Backs `zkv sign set` / `zkv sign del`.
 pub fn write_and_print(
     db_name: &str,
+    signer: Option<&str>,
     op: Op,
     key: &str,
     value: Option<&str>,
 ) -> anyhow::Result<()> {
-    let prepared = prepare(db_name, op, key, value)?;
+    let prepared = prepare(db_name, signer, op, key, value)?;
     print_prepared(op, key, &prepared);
     Ok(())
 }
@@ -898,11 +948,12 @@ pub fn write_and_print(
 /// `WRITERADD` (ignored otherwise).
 pub fn manage_and_print(
     db_name: &str,
+    signer: Option<&str>,
     op: Op,
     target: &str,
     scope: Option<&str>,
 ) -> anyhow::Result<()> {
-    let prepared = prepare_management(db_name, op, target, scope)?;
+    let prepared = prepare_management(db_name, signer, op, target, scope)?;
     print_prepared(op, target, &prepared);
     Ok(())
 }
