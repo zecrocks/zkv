@@ -270,8 +270,8 @@ signature statelessly. No wallet database, no local state mutated, and it can
 run while a full sync holds the database lock.
 
 ```
-# every validated update in the last ~hour (48 blocks), straight from an address
-zkv shallow scan --address zkv1… --depth 48
+# every validated update in the last ~hour (144 blocks), straight from an address
+zkv shallow scan --address zkv1… --depth 144
 
 # walk back from the tip until the key is found (a single key prints the bare value)
 zkv shallow get prices/zec_usd
@@ -287,7 +287,7 @@ wildcard; quote them so your shell doesn't expand them). A single exact key to
 `follow` output is labeled `key = value`.
 
 Shallow stays shallow: `get` searches at most `--max-depth` blocks back
-(default 48 ≈ 1 hour), walking newest-first and stopping as soon as every
+(default 144 ≈ 1 hour), walking newest-first and stopping as soon as every
 requested key or pattern resolves, so a recently-updated oracle key costs a
 handful of transaction fetches. Raise `--max-depth` explicitly for keys
 updated less often.

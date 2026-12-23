@@ -83,11 +83,11 @@ pub use source::{ChainSource, GrpcSource};
 use validate::{validate, InitObservation, RawHit, Validated};
 pub use validate::{ShallowCursor, ShallowUpdate, ShallowWarning};
 
-/// Default look-back window, ~1 hour at 75-second blocks: the `scan` window
+/// Default look-back window, ~1 hour at the 25-second blocks in force since NU7: the `scan` window
 /// and the `find` search bound alike. Shallow stays shallow by default; a
 /// caller that wants a deeper search raises [`ShallowOptions::max_depth`]
 /// (CLI `--max-depth`) explicitly.
-pub const DEFAULT_SCAN_DEPTH: u32 = 48;
+pub const DEFAULT_SCAN_DEPTH: u32 = 144;
 
 /// How many already-processed blocks a poll re-fetches behind the cursor, so a
 /// shallow reorg can't hide an update. Matches the wallet stack's maximum
@@ -794,9 +794,9 @@ mod tests {
         let m = |key: &str| signed_memo(&receiver, &sk, Op::Set, key, Some("v"), 0);
         source.push(990, 1, vec![m("rates/a")]);
         source.push(985, 2, vec![m("rates/b")]);
-        // Outside the grace window below the first match (990 - 48 = 942):
+        // Outside the grace window below the first match (990 - 144 = 846):
         // must not even be fetched.
-        source.push(900, 3, vec![m("rates/old")]);
+        source.push(840, 3, vec![m("rates/old")]);
 
         let mut c = client(source, &receiver, &root, 800);
         let o = ShallowOptions {
@@ -833,10 +833,10 @@ mod tests {
         let state = c.find(&["missing".into()], &opts()).await.expect("find");
 
         assert!(state.latest.is_empty());
-        // Default max_depth (48): floor = 1000 - 47.
-        assert_eq!(state.scanned.from, 953);
+        // Default max_depth (144): floor = 1000 - 143.
+        assert_eq!(state.scanned.from, 857);
         // The whole window was compact-scanned, nothing was enhanced.
-        assert_eq!(stats.borrow().candidate_ranges, vec![(953, 1_000)]);
+        assert_eq!(stats.borrow().candidate_ranges, vec![(857, 1_000)]);
         assert!(stats.borrow().tx_fetches.is_empty());
     }
 

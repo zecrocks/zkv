@@ -4,7 +4,7 @@
 //! pipeline and the trust model. Three subcommands:
 //!
 //! - `zkv shallow scan [--depth N]`: every validated update in the last N
-//!   blocks (default 48 ≈ 1 hour).
+//!   blocks (default 144 ≈ 1 hour).
 //! - `zkv shallow get <key>... [--max-depth N]`: walk back from the tip until
 //!   the key(s) are found and validated. Key arguments may be glob patterns
 //!   (`*` wildcard, Redis `KEYS`-style); a pattern reports every matching key.
@@ -90,7 +90,7 @@ struct ScanCmd {
     #[command(flatten)]
     shared: Shared,
 
-    /// Window size in blocks (~75s each; 48 ≈ 1 hour).
+    /// Window size in blocks (~25s each; 144 ≈ 1 hour).
     #[arg(long, default_value_t = DEFAULT_SCAN_DEPTH)]
     depth: u32,
 }
@@ -106,7 +106,7 @@ struct GetCmd {
     shared: Shared,
 
     /// How far back from the tip to search before giving up, in blocks
-    /// (~75s each; the default 48 ≈ 1 hour keeps shallow shallow; raise it
+    /// (~25s each; the default 144 ≈ 1 hour keeps shallow shallow; raise it
     /// explicitly for keys updated less often).
     #[arg(long, default_value_t = DEFAULT_SCAN_DEPTH)]
     max_depth: u32,
@@ -123,7 +123,7 @@ struct FollowCmd {
     shared: Shared,
 
     /// Initial look-back window in blocks for the current values printed
-    /// before watching begins (~75s each; 48 ≈ 1 hour).
+    /// before watching begins (~25s each; 144 ≈ 1 hour).
     #[arg(long, default_value_t = DEFAULT_SCAN_DEPTH)]
     depth: u32,
 
