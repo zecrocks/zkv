@@ -288,6 +288,22 @@ ZKV0 SET zec_usd_price 1008.33
           Everyone you share it with can read all values, forever, with no forward
           secrecy. Don't put secrets in it; it's a public, auditable KV log.
         </p>
+        <h4 class="doc-sub">Open writes</h4>
+        <p>
+          Settings are off until an owner turns them on with <code>CONFIG</code>. With
+          <code>open_namespaces on</code>, anyone may write, but only to keys in their
+          own section, <code>~&lt;their zkvid&gt;/…</code>. Readers recover the signer
+          from the signature, so it doesn't matter who broadcast the memo. Owners can
+          still change or delete anything.
+        </p>
+        <p>
+          <code>min_write_zat</code> puts a price on those writes: each one counts only
+          if its own output carries at least that many zatoshi, paid to the database's
+          address. Owners never owe it, granted writers don't owe it for what their
+          grant covers, and it never applies to management or lifecycle memos.
+        </p>
+        <pre class="wire">zkv admin config open_namespaces on
+zkv admin config min_write_zat 10000   # 0.0001 ZEC per open write</pre>
       </article>
 
       <!-- IDENTIFIERS -->
@@ -351,6 +367,9 @@ ZKV0 SET zec_usd_price 1008.33
 
         <div class="op"><div class="op-head"><span class="op-name">FINALIZE</span><span class="tag life">Lifecycle</span></div><p>Permanently seal the database. A one-way latch.</p><pre class="wire">ZKV0 FINALIZE
 &lt;sig&gt;</pre><p class="op-auth">Owner-only.</p></div>
+
+        <div class="op"><div class="op-head"><span class="op-name">CONFIG</span><span class="tag mgmt">Management</span></div><p>Change a database setting: <code>open_namespaces</code> or <code>min_write_zat</code>. <code>off</code> restores the default.</p><pre class="wire">ZKV0 CONFIG &lt;setting&gt; &lt;value&gt;
+[seq]&lt;sig&gt;</pre><p class="op-auth">Owner-only.</p></div>
       </div>
     </div>
   </section>
@@ -364,7 +383,9 @@ ZKV0 SET zec_usd_price 1008.33
 
       <div class="faq"><div class="faq-q">Who can write?</div><p>Any authorized signer, broadcasting to the database's address. Owners may write any key; writers act within their CREATE / UPDATE / DESTROY scope, and only under their key prefix if the grant has one. The creator (the root key that signs INIT) is the first authorized signer and becomes owner #1.</p></div>
 
-      <div class="faq"><div class="faq-q">Does each write cost money?</div><p>Yes. Every SET / DEL / INIT / management memo is one Zcash transaction with a ZIP-317 fee, real ZEC on mainnet. Fund the database's funding address first.</p></div>
+      <div class="faq"><div class="faq-q">Does each write cost money?</div><p>Yes. Every SET / DEL / INIT / management memo is one Zcash transaction with a ZIP-317 fee, real ZEC on mainnet. Fund the database's funding address first. A database open to everyone can also set a minimum payment, which outside writers send to the database along with each write.</p></div>
+
+      <div class="faq"><div class="faq-q">Can I let anyone write?</div><p>Yes, if an owner turns on <code>open_namespaces</code>. Each outside writer then controls only the keys in its own section, <code>~&lt;its zkvid&gt;/…</code>, and you can charge a minimum per write to discourage spam. It's off by default.</p></div>
 
       <div class="faq"><div class="faq-q">Is there replay protection?</div><p>Yes. Every write to a key carries a version number, and readers only honor the next expected version, so rebroadcasting an old signed memo can't roll a value back or bring a deleted key back; it's recognized as stale and dropped. Your own back-to-back writes to the same key are fine, since the client counts its in-flight writes.</p></div>
 

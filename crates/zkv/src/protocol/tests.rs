@@ -5371,6 +5371,36 @@ fn open_write_must_pay_the_minimum_and_grant_holders_need_not() {
 }
 
 #[test]
+fn admin_ops_never_owe_the_minimum_payment() {
+    let (root_sk, root_pk) = keypair();
+    let owner = pubkey_bech32(&keypair_from(0x61).1);
+    let writer = pubkey_bech32(&keypair_from(0x62).1);
+    let addr = "zkv1test1";
+    let mut memos = configured(
+        &root_sk,
+        addr,
+        &[("open_namespaces", "on"), ("min_write_zat", "1000")],
+    );
+    // Every one of these carries nothing.
+    memos.extend(
+        [
+            op_memo_v(&root_sk, addr, Op::Config, "min_write_zat", Some("2000"), 1),
+            op_memo(&root_sk, addr, Op::OwnerAdd, &owner, None),
+            op_memo_v(&root_sk, addr, Op::OwnerDel, &owner, None, 1),
+            op_memo(&root_sk, addr, Op::WriterAdd, &writer, Some("CREATE")),
+            op_memo_v(&root_sk, addr, Op::WriterDel, &writer, None, 1),
+            op_memo(&root_sk, addr, Op::Finalize, "", None),
+        ]
+        .map(confirmed_entry),
+    );
+    let res = replay_audit(memos, addr, &root_pk);
+    for row in &res.rows {
+        assert_eq!(row.outcome, RowOutcome::Applied, "{:?}", row.op);
+    }
+    assert_eq!(res.config.min_write_zat(), 2000);
+}
+
+#[test]
 fn a_minimum_payment_alone_opens_nothing() {
     let (root_sk, root_pk) = keypair();
     let (w_sk, w_pk) = keypair_from(0x61);
