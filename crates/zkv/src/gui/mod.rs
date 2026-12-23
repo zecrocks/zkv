@@ -286,7 +286,7 @@ struct CheckAddrReq {
 /// memo without broadcasting" request. `op` is the opcode (`SET`, `SETL`,
 /// `DEL`, `INIT`, `OWNERADD`/`OWNERDEL`/`WRITERADD`/`WRITERDEL`/`FINALIZE`);
 /// `key` is the data key or, for management ops, the target pubkey; `scope` is
-/// the `WRITERADD` capability string.
+/// the `WRITERADD` capability string and `prefix` its optional key prefix.
 #[derive(Deserialize)]
 struct SignMemoReq {
     op: String,
@@ -296,6 +296,8 @@ struct SignMemoReq {
     value: Option<String>,
     #[serde(default)]
     scope: Option<String>,
+    #[serde(default)]
+    prefix: Option<String>,
 }
 
 /// Body for `POST /databases/:name/sign-preview`. `op` is
@@ -568,7 +570,7 @@ async fn handle_sign_memo(
     Ok(Json(
         state
             .engine
-            .sign_memo(name, body.op, body.key, body.value, body.scope)
+            .sign_memo(name, body.op, body.key, body.value, body.scope, body.prefix)
             .await?,
     ))
 }

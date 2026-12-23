@@ -343,8 +343,19 @@ const lastUpdateCell = (r: KeyRow, tz?: string | null) => {
   );
 };
 
+// The key prefix a writer is confined to, as a chip beside its capabilities.
+const PrefixChip = ({ prefix, revoked }: { prefix: string; revoked?: boolean }) => (
+  <span
+    className="prefix-chip"
+    title={"Only " + prefix + " and keys under " + prefix + "/"}
+    style={revoked ? { opacity: 0.5, textDecoration: "line-through" } : undefined}
+  >
+    {prefix}
+  </span>
+);
+
 // Roles "Scope" cell: owners hold full authority (no scope); writers show
-// their capability tokens as chips. Reads are public to anyone with the
+// their capability tokens as chips, then the key prefix if they have one. Reads are public to anyone with the
 // UFVK, so there is no read capability to show.
 const roleScopeCell = (r: RoleRow) => {
   if (r.role === "owner") {
@@ -357,6 +368,7 @@ const roleScopeCell = (r: RoleRow) => {
       {caps.map((c) => (
         <span key={c} className="cap-chip">{c}</span>
       ))}
+      {r.prefix && <PrefixChip prefix={r.prefix} />}
     </span>
   );
 };
@@ -378,6 +390,7 @@ const revokedScopeCell = (r: RevokedRoleRow, tz?: string | null) => {
           {c}
         </span>
       ))}
+      {r.prefix && <PrefixChip prefix={r.prefix} revoked />}
       <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--fg-3)", whiteSpace: "nowrap" }}>
         revoked {when}
       </span>
@@ -1687,6 +1700,7 @@ const RoleDetail = ({ entry, db, creator, timeZone, onCopy, loading }: {
     pubkey: string;
     role: string;
     capabilities?: string[];
+    prefix?: string;
     revoked?: boolean;
     timestamp: number | null;
     height: number | null;
@@ -1775,7 +1789,19 @@ const RoleDetail = ({ entry, db, creator, timeZone, onCopy, loading }: {
           ) : (
             <span style={{ color: "var(--fg-3)" }}>—</span>
           )}
+          <div className="kv-row" style={{ marginTop: 8 }}>
+            <span className="label">Keys</span>
+            <span className="value">
+              {entry.prefix ? <PrefixChip prefix={entry.prefix} revoked={revoked} /> : "any key"}
+            </span>
+          </div>
           <div style={{ fontSize: 12, color: "var(--fg-3)", lineHeight: 1.5, marginTop: 8 }}>
+            {entry.prefix && (
+              <>
+                The prefix covers <code>{entry.prefix}</code> and every key under{" "}
+                <code>{entry.prefix}/</code>.{" "}
+              </>
+            )}
             A writer may write only within its scope. Reads are public to anyone holding the UFVK.
           </div>
         </div>

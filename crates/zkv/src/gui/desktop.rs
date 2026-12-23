@@ -328,8 +328,11 @@ mod ipc {
         key: Option<String>,
         value: Option<String>,
         scope: Option<String>,
+        prefix: Option<String>,
     ) -> Result<SignMemoResp, CmdError> {
-        Ok(engine.sign_memo(name, op, key, value, scope).await?)
+        Ok(engine
+            .sign_memo(name, op, key, value, scope, prefix)
+            .await?)
     }
 
     #[tauri::command(rename_all = "snake_case")]

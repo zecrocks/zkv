@@ -61,7 +61,7 @@
     // "set" | "del" | "init"; returns { memo, recipient }.
     signPreview: (name, op, key, value) => call("sign_preview", { name, op, key, value }),
     // Sign a memo without broadcasting (Reference builder). `fields` is
-    // { op, key?, value?, scope? }.
+    // { op, key?, value?, scope?, prefix? }.
     signMemo: (name, fields) => call("sign_memo", { name, ...fields }),
     create: (name, network, pool, phrase) => call("create", { name, network, pool, phrase: phrase ?? null }),
     generatePhrase: () => call("generate_phrase"),
@@ -180,7 +180,7 @@
     // "set" | "del" | "init"; returns { memo, recipient }.
     signPreview: (name, op, key, value) => req("POST", "/api/databases/" + enc(name) + "/sign-preview", { op, key, value }),
     // Sign a memo without broadcasting (Reference builder). `fields` is
-    // { op, key?, value?, scope? }.
+    // { op, key?, value?, scope?, prefix? }.
     signMemo: (name, fields) => req("POST", "/api/databases/" + enc(name) + "/sign", fields),
     create: (name, network, pool, phrase) => req("POST", "/api/databases", { name, network, pool, phrase: phrase ?? null }),
     generatePhrase: () => req("POST", "/api/phrase"),

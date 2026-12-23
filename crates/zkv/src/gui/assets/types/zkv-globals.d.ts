@@ -202,6 +202,7 @@ declare global {
     role: string; // owner | writer
     pubkey: string;
     capabilities: string[];
+    prefix?: string; // a writer confined to keys under this prefix
     height: number | null;
     timestamp: number | null;
     granted_by: string | null;
@@ -211,6 +212,7 @@ declare global {
     role: string; // owner | writer (held before revocation)
     pubkey: string;
     capabilities: string[];
+    prefix?: string; // a writer confined to keys under this prefix
     height: number | null;
     timestamp: number | null;
     revoked_by: string | null;

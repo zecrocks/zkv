@@ -39,7 +39,7 @@ use crate::{
     internal::pending,
     protocol::{
         AuditResult, AuthRegistry, Authority, GrantedRole, HistoryResult, HistoryStatus, InitState,
-        KeyState, Op, PendingOp, RevokedRole, RowOutcome, Scope,
+        KeyPrefix, KeyState, Op, PendingOp, RevokedRole, RowOutcome, Scope,
     },
     remote::{ConnectionArgs, Servers},
 };
@@ -1313,6 +1313,7 @@ impl Engine {
         key: Option<String>,
         value: Option<String>,
         scope: Option<String>,
+        prefix: Option<String>,
     ) -> Result<SignMemoResp, ZkvError> {
         let lock = self.db_lock(&name);
         let _guard = lock.lock().await;
@@ -1344,6 +1345,7 @@ impl Engine {
                              CREATE,UPDATE,DESTROY"
                         ))
                     })?;
+                    let parsed = confine_scope(parsed, prefix.as_deref()).map_err(bad)?;
                     db.prepare_management(Op::WriterAdd, &need_key()?, Some(&parsed))?
                 }
                 other => return Err(bad(format!("opcode {other:?} cannot be signed"))),
@@ -2345,6 +2347,24 @@ fn rejections_resp(audit: AuditResult) -> RejectionsResp {
     RejectionsResp { entries, total }
 }
 
+/// Confine a writer scope to the prefix typed into the Reference builder. A
+/// blank field means an unconfined grant; anything else must be a usable prefix,
+/// so a typo is refused rather than signed as "every key".
+fn confine_scope(scope: Scope, prefix: Option<&str>) -> Result<Scope, String> {
+    match prefix.map(str::trim).filter(|p| !p.is_empty()) {
+        None => Ok(scope),
+        Some(p) => KeyPrefix::normalize(p)
+            .map(|prefix| scope.with_prefix(prefix))
+            .ok_or_else(|| {
+                format!(
+                    "invalid key prefix {p:?}: expected `/`-separated segments with no \
+                     spaces or empty segments, like `names/bob`; leave it blank to allow \
+                     every key"
+                )
+            }),
+    }
+}
+
 /// Map the authorization registry into the JSON DTO: owners first (full
 /// authority, empty capability list), then scoped writers; each group in the
 /// registry's canonical `BTree` order. Pubkeys (rows, `creator`, and revoked
@@ -2743,6 +2763,38 @@ mod tests {
         let empty = roles_resp(&AuthRegistry::default(), Vec::new(), Vec::new(), None);
         assert!(empty.rows.is_empty());
         assert!(empty.creator.is_none());
+    }
+
+    #[test]
+    fn roles_resp_carries_writer_prefix() {
+        use crate::protocol::{pubkey_bech32, pubkey_of, Op};
+
+        let writer_key = pubkey_bech32(&pubkey_of(
+            &secp256k1::SecretKey::from_secret_bytes([7u8; 32]).unwrap(),
+        ));
+        let mut auth = AuthRegistry::default();
+        let _ = auth.apply_management(Op::WriterAdd, &writer_key, Some("CREATE names/bob"));
+
+        let resp = roles_resp(&auth, Vec::new(), Vec::new(), None);
+        // The prefix travels in its own field, never mixed into the chips.
+        assert_eq!(resp.rows[0].capabilities, vec!["CREATE"]);
+        assert_eq!(resp.rows[0].prefix.as_deref(), Some("names/bob"));
+    }
+
+    #[test]
+    fn confine_scope_never_widens_a_bad_prefix() {
+        let caps = || Scope::parse("CREATE,UPDATE").unwrap();
+        let wire = |p| confine_scope(caps(), p).map(|s| s.to_wire());
+
+        assert_eq!(wire(None).unwrap(), "CREATE,UPDATE");
+        assert_eq!(wire(Some("  ")).unwrap(), "CREATE,UPDATE");
+        assert_eq!(
+            wire(Some(" /names/bob/ ")).unwrap(),
+            "CREATE,UPDATE names/bob"
+        );
+        for bad in ["/", "names//bob", "names bob"] {
+            assert!(wire(Some(bad)).is_err(), "{bad:?} must be refused");
+        }
     }
 
     #[test]

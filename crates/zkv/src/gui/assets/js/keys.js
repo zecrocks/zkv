@@ -210,18 +210,27 @@ const lastUpdateCell = (r, tz) => {
     fmtAgo(r.updated_at)
   ) : /* @__PURE__ */ React.createElement("span", { style: { color: "var(--fg-3)" } }, "\u2014");
 };
+const PrefixChip = ({ prefix, revoked }) => /* @__PURE__ */ React.createElement(
+  "span",
+  {
+    className: "prefix-chip",
+    title: "Only " + prefix + " and keys under " + prefix + "/",
+    style: revoked ? { opacity: 0.5, textDecoration: "line-through" } : void 0
+  },
+  prefix
+);
 const roleScopeCell = (r) => {
   if (r.role === "owner") {
     return /* @__PURE__ */ React.createElement("span", { style: { color: "var(--fg-3)", fontStyle: "italic" } }, "full authority");
   }
   const caps = r.capabilities || [];
   if (caps.length === 0) return /* @__PURE__ */ React.createElement("span", { style: { color: "var(--fg-3)" } }, "\u2014");
-  return /* @__PURE__ */ React.createElement("span", { style: { display: "inline-flex", gap: 4, flexWrap: "wrap" } }, caps.map((c) => /* @__PURE__ */ React.createElement("span", { key: c, className: "cap-chip" }, c)));
+  return /* @__PURE__ */ React.createElement("span", { style: { display: "inline-flex", gap: 4, flexWrap: "wrap" } }, caps.map((c) => /* @__PURE__ */ React.createElement("span", { key: c, className: "cap-chip" }, c)), r.prefix && /* @__PURE__ */ React.createElement(PrefixChip, { prefix: r.prefix }));
 };
 const revokedScopeCell = (r, tz) => {
   const when = r.timestamp != null ? fmtWhen(r.timestamp, tz) : r.height != null ? "#" + r.height : "unknown time";
   const caps = r.role === "writer" ? r.capabilities || [] : [];
-  return /* @__PURE__ */ React.createElement("span", { style: { display: "inline-flex", gap: 6, flexWrap: "wrap", alignItems: "center" } }, caps.map((c) => /* @__PURE__ */ React.createElement("span", { key: c, className: "cap-chip", style: { opacity: 0.5, textDecoration: "line-through" } }, c)), /* @__PURE__ */ React.createElement("span", { style: { fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--fg-3)", whiteSpace: "nowrap" } }, "revoked ", when));
+  return /* @__PURE__ */ React.createElement("span", { style: { display: "inline-flex", gap: 6, flexWrap: "wrap", alignItems: "center" } }, caps.map((c) => /* @__PURE__ */ React.createElement("span", { key: c, className: "cap-chip", style: { opacity: 0.5, textDecoration: "line-through" } }, c)), r.prefix && /* @__PURE__ */ React.createElement(PrefixChip, { prefix: r.prefix, revoked: true }), /* @__PURE__ */ React.createElement("span", { style: { fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--fg-3)", whiteSpace: "nowrap" } }, "revoked ", when));
 };
 const fundingAmount = (t, network) => {
   const received = t.direction === "received";
@@ -700,7 +709,7 @@ const RoleDetail = ({ entry, db, creator, timeZone, onCopy, loading }) => {
       style: revoked ? { opacity: 0.5, textDecoration: "line-through" } : void 0
     },
     c
-  ))) : /* @__PURE__ */ React.createElement("span", { style: { color: "var(--fg-3)" } }, "\u2014"), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: "var(--fg-3)", lineHeight: 1.5, marginTop: 8 } }, "A writer may write only within its scope. Reads are public to anyone holding the UFVK.")), /* @__PURE__ */ React.createElement("div", { className: "detail-section" }, /* @__PURE__ */ React.createElement("h4", null, revoked ? "Revoked" : "Granted"), /* @__PURE__ */ React.createElement("div", { className: "kv-row" }, /* @__PURE__ */ React.createElement("span", { className: "label" }, "When"), /* @__PURE__ */ React.createElement(
+  ))) : /* @__PURE__ */ React.createElement("span", { style: { color: "var(--fg-3)" } }, "\u2014"), /* @__PURE__ */ React.createElement("div", { className: "kv-row", style: { marginTop: 8 } }, /* @__PURE__ */ React.createElement("span", { className: "label" }, "Keys"), /* @__PURE__ */ React.createElement("span", { className: "value" }, entry.prefix ? /* @__PURE__ */ React.createElement(PrefixChip, { prefix: entry.prefix, revoked }) : "any key")), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: "var(--fg-3)", lineHeight: 1.5, marginTop: 8 } }, entry.prefix && /* @__PURE__ */ React.createElement(React.Fragment, null, "The prefix covers ", /* @__PURE__ */ React.createElement("code", null, entry.prefix), " and every key under", " ", /* @__PURE__ */ React.createElement("code", null, entry.prefix, "/"), ".", " "), "A writer may write only within its scope. Reads are public to anyone holding the UFVK.")), /* @__PURE__ */ React.createElement("div", { className: "detail-section" }, /* @__PURE__ */ React.createElement("h4", null, revoked ? "Revoked" : "Granted"), /* @__PURE__ */ React.createElement("div", { className: "kv-row" }, /* @__PURE__ */ React.createElement("span", { className: "label" }, "When"), /* @__PURE__ */ React.createElement(
     "span",
     {
       className: "value",

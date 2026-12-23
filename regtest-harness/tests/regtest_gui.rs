@@ -219,6 +219,30 @@ async fn the_gui_drives_a_real_database() {
         "the GUI's own write must verify against the registry",
     );
 
+    // ---- a prefix-confined grant from the Reference builder ----
+    //
+    // Signed, not broadcast. The target only has to be a valid public key, so
+    // this is the secp256k1 generator point.
+    let target = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    let grant = |prefix: &str| json!({ "op": "WRITERADD", "key": target, "scope": "CREATE,UPDATE", "prefix": prefix });
+    let (status, body) = gui
+        .post(&format!("/api/databases/{DB}/sign"), grant("names/bob/"))
+        .await
+        .expect("sign a confined grant");
+    assert_eq!(status, 200, "the owner can sign a grant, got {body:#?}");
+    let unsigned = body["unsigned"].as_str().expect("an unsigned memo");
+    assert!(
+        unsigned.starts_with("ZKV0 WRITERADD zkvid1")
+            && unsigned.ends_with(" CREATE,UPDATE names/bob"),
+        "the signed grant must carry the normalized prefix, got {unsigned:?}",
+    );
+    // A prefix that names no section is refused, never signed as "every key".
+    let (status, body) = gui
+        .post(&format!("/api/databases/{DB}/sign"), grant("/"))
+        .await
+        .expect("sign a grant with a bad prefix");
+    assert_ne!(status, 200, "a bad prefix must not be signed: {body:#?}");
+
     // ---- the ZkvError -> HTTP contract the frontend branches on ----
     let (status, _) = gui
         .post(

@@ -23,6 +23,10 @@ const DROP = {
     t: "OutOfScope",
     d: "The signer is a scoped writer that lacks the capability this write needs, namely CREATE for a new key, UPDATE for an existing key, or DESTROY for a delete.",
   },
+  OutOfPrefix: {
+    t: "OutOfPrefix",
+    d: "The signer's writer grant is confined to a key prefix and this key is outside it. A prefix matches whole / segments: names/bob covers names/bob and names/bob/site, not names/bobby.",
+  },
   StaleVersion: {
     t: "StaleVersion",
     d: "The sequence on the signature line is outside the entity's bounded-forward window (current … current+256): below it is a stale replay or lost compare-and-swap, far above it is a desync. Versions are tombstone-surviving, so a deleted key / revoked target can't be revived by replaying an old memo.",
@@ -73,7 +77,7 @@ const DROP = {
   },
   InvalidScope: {
     t: "InvalidScope",
-    d: "The WRITERADD scope did not parse as a non-empty subset of CREATE,UPDATE,DESTROY.",
+    d: "The WRITERADD scope did not parse as a non-empty subset of CREATE,UPDATE,DESTROY, optionally followed by one space and a valid key prefix.",
   },
   VersionNotNumeric: {
     t: "VersionNotNumeric",
@@ -150,6 +154,14 @@ interface OpcodeDef {
   errors: string[];
 }
 
+// A typed key prefix as the wire's trailing token, trimmed the way the backend
+// normalizes it before signing (so `names/bob/` previews as `names/bob`).
+// Input that trims to nothing but isn't blank is left visible: signing refuses it.
+const prefixToken = (p?: string) => {
+  const t = (p || "").trim();
+  return t ? " " + (t.replace(/^\/+|\/+$/g, "") || t) : "";
+};
+
 const OPCODES: OpcodeDef[] = [
   {
     id: "set",
@@ -167,7 +179,7 @@ const OPCODES: OpcodeDef[] = [
     unsigned: (v) => `ZKV0 SET ${v.key || "<key>"} ${v.value ? v.value : "<value>"}`,
     api: (v) => ({ op: "SET", key: v.key || "", value: v.value || "" }),
     signable: true,
-    errors: ["NoWriteAuthority", "OutOfScope", "StaleVersion"],
+    errors: ["NoWriteAuthority", "OutOfScope", "OutOfPrefix", "StaleVersion"],
   },
   {
     id: "setl",
@@ -186,7 +198,7 @@ const OPCODES: OpcodeDef[] = [
       `ZKV0 SETL ${v.key || "<key>"} ${byteLen(v.value)}\n${v.value || ""}`,
     api: (v) => ({ op: "SETL", key: v.key || "", value: v.value || "" }),
     signable: true,
-    errors: ["NoWriteAuthority", "OutOfScope", "StaleVersion"],
+    errors: ["NoWriteAuthority", "OutOfScope", "OutOfPrefix", "StaleVersion"],
   },
   {
     id: "del",
@@ -201,7 +213,7 @@ const OPCODES: OpcodeDef[] = [
     unsigned: (v) => `ZKV0 DEL ${v.key || "<key>"}`,
     api: (v) => ({ op: "DEL", key: v.key || "" }),
     signable: true,
-    errors: ["NoWriteAuthority", "OutOfScope", "StaleVersion"],
+    errors: ["NoWriteAuthority", "OutOfScope", "OutOfPrefix", "StaleVersion"],
   },
   {
     id: "init",
@@ -254,15 +266,16 @@ const OPCODES: OpcodeDef[] = [
     kind: "Management",
     summary: "Grant (or overwrite) a scoped writer.",
     authz: "Owner-only.",
-    wire: "ZKV0 WRITERADD <pubkey> <scope>\n" + SIG_LINE,
+    wire: "ZKV0 WRITERADD <pubkey> <scope> [<prefix>]\n" + SIG_LINE,
     desc:
-      "Grants a writer a capability scope, a subset of CREATE, UPDATE, DESTROY (canonical order). WRITERADD overwrites the scope wholesale; it is not additive. Reads are public to anyone holding the address, so there is no read capability (\"CRUD minus R\").",
+      "Grants a writer a capability scope, a subset of CREATE, UPDATE, DESTROY (canonical order). An optional key prefix confines the grant to one section: names/bob covers names/bob and names/bob/…, but not names/bobby. Clients that predate prefixes ignore a confined writer entirely. WRITERADD overwrites the whole grant, prefix included; it is not additive. Reads are public to anyone holding the address, so there is no read capability (\"CRUD minus R\").",
     inputs: [
       { name: "key", label: "Target pubkey", ph: "zkvid1… (or raw hex)" },
       { name: "scope", label: "Scope", type: "scope" },
+      { name: "prefix", label: "Key prefix (optional; blank allows every key)", ph: "names/bob" },
     ],
-    unsigned: (v) => `ZKV0 WRITERADD ${v.key || "<zkvid1…>"} ${v.scope || "<scope>"}`,
-    api: (v) => ({ op: "WRITERADD", key: v.key || "", scope: v.scope || "" }),
+    unsigned: (v) => `ZKV0 WRITERADD ${v.key || "<zkvid1…>"} ${v.scope || "<scope>"}${prefixToken(v.prefix)}`,
+    api: (v) => ({ op: "WRITERADD", key: v.key || "", scope: v.scope || "", prefix: v.prefix || "" }),
     signable: true,
     errors: ["NotOwner", "InvalidTargetPubkey", "InvalidScope", "WriterTargetIsOwner", "StaleVersion"],
   },
@@ -599,7 +612,7 @@ const Design = ({ onCopy }: { onCopy: (s: string) => void }) => (
     </p>
     <h3 className="ref-sub">Owners and writers</h3>
     <p className="ref-p">
-      The root (UFVK-derived) key becomes owner #1 when INIT confirms, and is the permanent <em>creator</em>. Owners may write anything and manage the registry; writers are limited to a scope of CREATE / UPDATE / DESTROY. Authorization is enforced identically by every reader (it's just replay), so it holds with no central server. An owner can also <code>FINALIZE</code> the database, a one-way latch that seals it permanently, after which every further write is dropped.
+      The root (UFVK-derived) key becomes owner #1 when INIT confirms, and is the permanent <em>creator</em>. Owners may write anything and manage the registry; writers are limited to a scope of CREATE / UPDATE / DESTROY, and optionally to keys under one prefix. Authorization is enforced identically by every reader (it's just replay), so it holds with no central server. An owner can also <code>FINALIZE</code> the database, a one-way latch that seals it permanently, after which every further write is dropped.
     </p>
     <h3 className="ref-sub">Privacy caveat</h3>
     <p className="ref-p">
@@ -647,10 +660,10 @@ const Faq = () => (
     <h2 className="ref-h">FAQ</h2>
     {[
       ["Can anyone read my data?", "Yes, if they have your database's zkv1 address. The zkv address is a viewing key, so anyone you share it with can read every value, now and forever. There's no forward secrecy. Don't store secrets."],
-      ["Who can write?", "Any authorized signer, broadcasting to the database's UA (the address derived from its viewing key). Owners may write any key; writers act within their CREATE / UPDATE / DESTROY scope. The creator, the root key that signs INIT, is the first authorized signer and becomes owner #1."],
+      ["Who can write?", "Any authorized signer, broadcasting to the database's UA (the address derived from its viewing key). Owners may write any key; writers act within their CREATE / UPDATE / DESTROY scope, and only under their key prefix if they have one. The creator, the root key that signs INIT, is the first authorized signer and becomes owner #1."],
       ["Does each write cost money?", "Yes. Every SET / DEL / INIT / management memo is one Zcash transaction with a ZIP-317 fee, real ZEC on mainnet. Fund the database's funding address first."],
       ["Is there replay protection?", "Yes. Every write to a key carries a version number, and readers only honor the next expected version. So rebroadcasting an old signed memo can't roll a value back or bring a deleted key back; it is recognized as stale and dropped. A side effect is light throttling on a single key: if two writers race, the first to confirm wins and the other has to re-read and retry. Your own back-to-back writes to the same key are fine, since the client counts its in-flight writes, and a generous forward window keeps one stuck write from blocking the ones after it."],
-      ["Why was my write ignored?", "Readers silently drop writes that fail authorization (NoWriteAuthority / NotOwner / OutOfScope), replay protection (StaleVersion), or memo validity (MalformedMemo / BadSignature). See each opcode's Errors section. The builder pre-checks authorization so an unauthorized Sign fails fast."],
+      ["Why was my write ignored?", "Readers silently drop writes that fail authorization (NoWriteAuthority / NotOwner / OutOfScope / OutOfPrefix), replay protection (StaleVersion), or memo validity (MalformedMemo / BadSignature). See each opcode's Errors section. The builder pre-checks authorization so an unauthorized Sign fails fast."],
       ["What's the difference between SET and SETL?", "SET is the compact one-line form; SETL frames the value by byte length so it can be empty, multi-line, or binary. They're semantically identical, but a signature is bound to one opcode string; they're not interchangeable. The client auto-promotes SET → SETL when needed."],
       ["Can I sign a memo without broadcasting it?", "Yes. That's exactly what each opcode builder's Sign button does. It produces the real signed memo (the GUI counterpart of `zkv sign`); copy it and relay it through any funded wallet or the faucet."],
       ["Can a deleted key be recreated by replaying the old SET?", "No. The per-key version counter is tombstone-surviving, so an old SET falls below the window and is dropped as StaleVersion."],

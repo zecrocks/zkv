@@ -841,6 +841,14 @@ select,
   border: 1px solid var(--border-2);
 }
 
+/* A writer's key prefix: a key name, so it keeps its case and may wrap. */
+.prefix-chip {
+  display: inline-block; max-width: 100%;
+  font-family: var(--font-mono); font-size: 11px;
+  padding: 0 5px; border-radius: 2px; overflow-wrap: anywhere;
+  color: var(--fg-1); border: 1px dashed var(--border-2);
+}
+
 .tag-self {
   font-family: var(--font-mono); font-size: 9.5px;
   letter-spacing: 0.08em; text-transform: uppercase;
