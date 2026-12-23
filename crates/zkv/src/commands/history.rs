@@ -592,7 +592,16 @@ struct HistoryEntryJson<'a> {
     verified: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     comment: Option<String>,
+    /// The off-chain batch file this write came from, and its place in it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    batch: Option<BatchJson<'a>>,
     status: StatusJson,
+}
+
+#[derive(Serialize)]
+struct BatchJson<'a> {
+    sha256: &'a str,
+    index: u32,
 }
 
 impl<'a> From<&'a HistoryEntry> for HistoryEntryJson<'a> {
@@ -610,6 +619,10 @@ impl<'a> From<&'a HistoryEntry> for HistoryEntryJson<'a> {
             signer: e.signer.as_deref(),
             verified: e.verified,
             comment: e.comment(),
+            batch: e.batch.as_ref().map(|b| BatchJson {
+                sha256: &b.sha256,
+                index: b.index,
+            }),
             status: StatusJson::from(&e.status),
         }
     }

@@ -153,6 +153,7 @@ impl Engine {
             cfg: crate::config::WalletConfig::placeholder(network),
             kind: EngineKind::Fleet { network },
             app,
+            conn: conn.clone(),
             node: tokio::sync::Mutex::new(None),
             busy_wait: Some(super::DEFAULT_BUSY_WAIT),
             progress: Default::default(),

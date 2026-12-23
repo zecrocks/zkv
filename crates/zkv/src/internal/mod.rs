@@ -1,6 +1,7 @@
 //! Internal (non-CLI) helpers shared across commands.
 
 pub mod account;
+pub mod blobs;
 pub mod funding;
 pub mod pending;
 pub mod recover;

@@ -120,7 +120,7 @@ jobs:
         image: ${{ github.event_name == 'schedule' && fromJSON('["pinned", "latest"]') || fromJSON('["event"]') }}
         include:
           - suite: zkv
-            tests: --lib --test regtest_unfunded --test regtest_kv --test regtest_lock --test regtest_gui --test regtest_migration --test regtest_fleet
+            tests: --lib --test regtest_unfunded --test regtest_kv --test regtest_lock --test regtest_gui --test regtest_migration --test regtest_fleet --test regtest_batch
     name: regtest (${{ matrix.suite }}, ${{ matrix.image }})
     steps:
       - uses: actions/checkout@v4

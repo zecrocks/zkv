@@ -3557,6 +3557,7 @@ fn confirmed_entry(text: String) -> AuditEntry {
         text,
         status: WriteStatus::Confirmed,
         paid: 0,
+        output_index: 0,
     }
 }
 
@@ -3568,6 +3569,7 @@ fn confirming_entry(text: String, done: u32, required: u32) -> AuditEntry {
         text,
         status: WriteStatus::Confirming { done, required },
         paid: 0,
+        output_index: 0,
     }
 }
 
@@ -3582,21 +3584,18 @@ fn history_folding_attributes_delegated_writer_and_authorization() {
     let root_hex = pubkey_bech32(&root_pk);
     let w_hex = pubkey_bech32(&w_pk);
 
+    let folder = Folder::new(addr, &root_pk, BatchContext::NONE);
     let mut acc = ReplayResult::default();
     let mut fold = |text: String| {
-        history_entry_folding(
-            addr,
-            &root_hex,
-            &text,
-            Some(100),
-            None,
-            String::new(),
-            0,
-            0,
-            HistoryStatus::Confirmed { confirmations: 10 },
-            &WriteStatus::Confirmed,
-            &mut acc,
-        )
+        let row = MemoRow {
+            text: &text,
+            at: &MemoPosition::default(),
+            status: &WriteStatus::Confirmed,
+            block_time: None,
+            paid: 0,
+        };
+        let shown = HistoryStatus::Confirmed { confirmations: 10 };
+        history_entries_folding(&folder, &row, &shown, &mut acc).pop()
     };
 
     // INIT emits the genesis entry, signed by (and attributed to) root.
@@ -5517,18 +5516,21 @@ fn unknown_settings_are_kept_reported_and_undone_by_off() {
     let addr = "zkv1test1";
     let mut memos = vec![
         init_memo(&sk, addr),
-        op_memo(&sk, addr, Op::Config, "offchain", Some("on")),
+        op_memo(&sk, addr, Op::Config, "not_invented_yet", Some("on")),
         op_memo(&sk, addr, Op::Config, "open_namespaces", Some("maybe")),
     ];
     let res = replay_confirmed(addr, &pk, memos.clone());
     assert_eq!(
         res.config.unsupported(),
-        vec!["offchain on".to_owned(), "open_namespaces maybe".to_owned()]
+        vec![
+            "not_invented_yet on".to_owned(),
+            "open_namespaces maybe".to_owned()
+        ]
     );
     assert!(!res.config.open_namespaces());
 
     memos.extend([
-        op_memo_v(&sk, addr, Op::Config, "offchain", Some("off"), 1),
+        op_memo_v(&sk, addr, Op::Config, "not_invented_yet", Some("off"), 1),
         op_memo_v(&sk, addr, Op::Config, "open_namespaces", Some("on"), 1),
     ]);
     let res = replay_confirmed(addr, &pk, memos);
@@ -5569,4 +5571,441 @@ fn verify_memo_reports_the_payment_an_open_write_needs() {
     )
     .unwrap();
     assert_eq!(v.required_zat, 0, "owners write for free");
+}
+
+// ----- off-chain batches (BATCH / VOID) -----
+
+/// Batch files by hash, as a reader would hold them.
+#[derive(Default)]
+struct Files(BTreeMap<String, Vec<u8>>);
+
+impl BatchFiles for Files {
+    fn load(&self, sha256: &str) -> Option<Vec<u8>> {
+        self.0.get(sha256).cloned()
+    }
+}
+
+const ARWEAVE_ID: &str = "k1Qz3v0Yh5w7bN2sX8dF4gJ6mP9rT1uV_aC-eE0iL2o";
+
+/// Display txid of the memo at `height` in a [`Chain`].
+fn txid_at(height: u32) -> String {
+    format!("{height:064x}")
+}
+
+/// A database whose memos are mined one per block from height 1, starting with
+/// INIT and `CONFIG offchain on`.
+struct Chain {
+    addr: &'static str,
+    memos: Vec<String>,
+    files: Files,
+}
+
+impl Chain {
+    fn new() -> Self {
+        let addr = "zkv1test1";
+        let (sk, _) = keypair();
+        Chain {
+            addr,
+            memos: vec![
+                init_memo(&sk, addr),
+                op_memo(&sk, addr, Op::Config, "offchain", Some("on")),
+            ],
+            files: Files::default(),
+        }
+    }
+
+    /// Mine `memo`, returning its height.
+    fn mine(&mut self, memo: String) -> u32 {
+        self.memos.push(memo);
+        self.memos.len() as u32
+    }
+
+    fn write(&mut self, op: Op, key: &str, value: Option<&str>, seq: u64) -> u32 {
+        let (sk, _) = keypair();
+        self.mine(op_memo_v(&sk, self.addr, op, key, value, seq))
+    }
+
+    /// Mine an anchor for `file`, signed by `sk`.
+    fn anchor(&mut self, sk: &secp256k1::SecretKey, file: &[u8], seq: u64) -> (u32, String) {
+        let anchor = BatchAnchor::for_file(file, ARWEAVE_ID).unwrap();
+        self.anchor_as(sk, &anchor, seq)
+    }
+
+    fn anchor_as(
+        &mut self,
+        sk: &secp256k1::SecretKey,
+        anchor: &BatchAnchor,
+        seq: u64,
+    ) -> (u32, String) {
+        let value = anchor.to_value();
+        let memo = op_memo_v(sk, self.addr, Op::Batch, &anchor.sha256, Some(&value), seq);
+        (self.mine(memo), anchor.sha256.clone())
+    }
+
+    fn void(&mut self, sk: &secp256k1::SecretKey, height: u32) -> u32 {
+        let memo = op_memo(sk, self.addr, Op::Void, &txid_at(height), Some("0"));
+        self.mine(memo)
+    }
+
+    fn set(&self, sk: &secp256k1::SecretKey, key: &str, value: &str, seq: u64) -> String {
+        op_memo_v(sk, self.addr, Op::Set, key, Some(value), seq)
+    }
+
+    fn voids(&self) -> Vec<BatchVoid> {
+        self.heights()
+            .filter_map(|(at, memo)| BatchVoid::from_memo(memo, self.addr, at, true, true))
+            .collect()
+    }
+
+    fn heights(&self) -> impl Iterator<Item = (MemoPosition, &String)> {
+        self.memos.iter().zip(1..).map(|(memo, h)| {
+            let at = MemoPosition {
+                height: Some(h),
+                txid: txid_at(h),
+                output_index: 0,
+            };
+            (at, memo)
+        })
+    }
+
+    fn replay(&self) -> ReplayResult {
+        let (_, pk) = keypair();
+        let voids = self.voids();
+        let batches = BatchContext {
+            files: &self.files,
+            voids: &voids,
+        };
+        let rows = self.heights().map(|(at, memo)| ReplayEntry {
+            text: memo.clone(),
+            status: WriteStatus::Confirmed,
+            txid: at.txid,
+            block_time: None,
+            paid: 0,
+            mined_height: at.height,
+            output_index: 0,
+        });
+        replay_with_batches(rows, None, self.addr, &pk, false, batches).unwrap()
+    }
+
+    fn audit(&self) -> AuditResult {
+        let (_, pk) = keypair();
+        let voids = self.voids();
+        let batches = BatchContext {
+            files: &self.files,
+            voids: &voids,
+        };
+        let rows = self.heights().map(|(at, memo)| AuditEntry {
+            mined_height: at.height,
+            timestamp: None,
+            txid: at.txid,
+            text: memo.clone(),
+            status: WriteStatus::Confirmed,
+            paid: 0,
+            output_index: 0,
+        });
+        replay_audit_with_batches(rows, self.addr, &pk, batches)
+    }
+
+    fn outcome_at(&self, height: u32) -> RowOutcome {
+        let rows = self.audit().rows;
+        rows.iter()
+            .find(|r| r.mined_height == Some(height) && r.batch.is_none())
+            .unwrap()
+            .outcome
+    }
+}
+
+fn values(state: &ReplayResult) -> Vec<(&str, &str)> {
+    let confirmed = |ks: &'_ KeyState| ks.confirmed.is_some();
+    state
+        .state
+        .iter()
+        .filter(|(_, ks)| confirmed(ks))
+        .map(|(k, ks)| (k.as_str(), ks.confirmed.as_deref().unwrap()))
+        .collect()
+}
+
+#[test]
+fn batch_file_round_trips_and_rejects_anything_malformed() {
+    let (sk, _) = keypair();
+    let chain = Chain::new();
+    let ops = vec![
+        chain.set(&sk, "a", "1", 0),
+        // Length framing: the value holds a newline and a line like a header.
+        op_memo(&sk, chain.addr, Op::SetL, "b", Some("x\n12\nZKV0 DEL a")),
+        op_memo(&sk, chain.addr, Op::Del, "a", None),
+        chain.set(&sk, "emoji", "\u{1f980}", 0),
+    ];
+    let file = encode_batch_file(&ops).unwrap();
+    assert_eq!(parse_batch_file(&file), Some(ops.clone()));
+
+    let text = String::from_utf8(file).unwrap();
+    for bad in [
+        String::new(),
+        "ZKV0 FILE 0\n".to_owned(),
+        text.replacen("FILE 4", "FILE 3", 1),
+        text.replacen("FILE 4", "FILE 04", 1),
+        format!("{text}\n"),
+        text[..text.len() - 1].to_owned(),
+        text.replacen("ZKV0 SET a", "ZKV1 SET a", 1),
+        // A length that ends inside a character.
+        "ZKV0 FILE 1\n1\n\u{1f980}\n".to_owned(),
+    ] {
+        assert_eq!(parse_batch_file(bad.as_bytes()), None, "{bad:?}");
+    }
+    assert_eq!(parse_batch_file(b"ZKV0 FILE 1\n1\n\xff\n"), None);
+
+    let config = op_memo(&sk, chain.addr, Op::Config, "offchain", Some("off"));
+    let with_config = format!("ZKV0 FILE 1\n{}\n{config}\n", config.len());
+    assert_eq!(parse_batch_file(with_config.as_bytes()), None);
+    assert!(encode_batch_file(&[config]).is_err());
+    assert!(encode_batch_file(&[]).is_err());
+    let big = vec![ops[0].clone(); MAX_BATCH_BYTES as usize / ops[0].len() + 1];
+    assert!(encode_batch_file(&big).is_err());
+}
+
+#[test]
+fn batch_anchor_round_trips_and_needs_permanent_storage() {
+    let anchor = BatchAnchor::for_file(b"abc", ARWEAVE_ID).unwrap_err();
+    assert!(!anchor.to_string().is_empty(), "not a batch file");
+
+    let (sk, _) = keypair();
+    let file = encode_batch_file(&[op_memo(&sk, "zkv1test1", Op::Del, "a", None)]).unwrap();
+    let anchor = BatchAnchor::for_file(&file, ARWEAVE_ID).unwrap();
+    let (key, value) = (anchor.sha256.as_str(), anchor.to_value());
+    assert_eq!(BatchAnchor::parse(key, &value), Some(anchor.clone()));
+    assert_eq!(anchor.arweave_ids().collect::<Vec<_>>(), [ARWEAVE_ID]);
+    assert!(BatchAnchor::for_file(&file, "short").is_err());
+
+    // More places to look, including kinds this build does not know.
+    let more = format!("{value} https://example.com/f");
+    let parsed = BatchAnchor::parse(key, &more).unwrap();
+    assert_eq!(parsed.arweave_ids().collect::<Vec<_>>(), [ARWEAVE_ID]);
+
+    let len = file.len();
+    for bad in [
+        format!("{len} 1 https://example.com/f"),
+        format!("{len} 1"),
+        format!("0{len} 1 ar://{ARWEAVE_ID}"),
+        format!("{} 1 ar://{ARWEAVE_ID}", MAX_BATCH_BYTES + 1),
+        format!("{len} 1  ar://{ARWEAVE_ID}"),
+    ] {
+        assert_eq!(BatchAnchor::parse(key, &bad), None, "{bad:?}");
+    }
+    assert_eq!(BatchAnchor::parse(&key.to_uppercase(), &value), None);
+    // It has to fit in a memo beside its signature.
+    let memo = op_memo_v(&sk, "zkv1test1", Op::Batch, key, Some(&value), 70_000);
+    assert!(memo.len() <= 512, "{}", memo.len());
+}
+
+#[test]
+fn batch_replays_its_file_at_the_anchor() {
+    let (sk, _) = keypair();
+    let (w_sk, w_pk) = keypair_from(0x33);
+    let mut c = Chain::new();
+    c.write(Op::Set, "a", Some("before"), 0);
+    c.write(Op::Set, "gone", Some("x"), 0);
+    c.write(Op::WriterAdd, &pk_hex(&w_pk), Some("CREATE"), 0);
+    let ops = [
+        c.set(&sk, "a", "batch", 1),
+        op_memo_v(&sk, c.addr, Op::Del, "gone", None, 1),
+        c.set(&w_sk, "theirs", "1", 0),
+        // Not covered by their grant, and stale: each drops on its own.
+        c.set(&w_sk, "a", "stolen", 2),
+        c.set(&sk, "a", "old", 0),
+    ];
+    let file = encode_batch_file(&ops).unwrap();
+    let (at, sha) = c.anchor(&sk, &file, 0);
+    c.write(Op::Set, "after", Some("1"), 0);
+
+    // Without the file: everything up to the anchor, nothing after it.
+    let halted = c.replay();
+    assert_eq!(values(&halted), [("a", "before"), ("gone", "x")]);
+    assert_eq!(halted.halted.unwrap().at.height, Some(at));
+    assert_eq!(
+        c.outcome_at(at),
+        RowOutcome::Dropped(DropReason::BatchFileMissing)
+    );
+
+    c.files.0.insert(sha.clone(), file);
+    let state = c.replay();
+    assert_eq!(
+        values(&state),
+        [("a", "batch"), ("after", "1"), ("theirs", "1")]
+    );
+    assert!(state.halted.is_none());
+    assert_eq!(state.kv_versions["a"], 2);
+    assert_eq!(state.target_versions[&format!("batch:{sha}")], 1);
+
+    let audit = c.audit();
+    let outcomes: Vec<_> = audit
+        .rows
+        .iter()
+        .filter_map(|r| Some((r.batch.as_ref()?.index, r.outcome)))
+        .collect();
+    assert!(matches!(
+        outcomes[..],
+        [
+            (1, RowOutcome::Applied),
+            (2, RowOutcome::Applied),
+            (3, RowOutcome::Applied),
+            (4, RowOutcome::Dropped(DropReason::OutOfScope { .. })),
+            (5, RowOutcome::Dropped(DropReason::StaleVersion)),
+        ]
+    ));
+}
+
+#[test]
+fn batch_needs_the_setting_and_an_owner() {
+    let (sk, _) = keypair();
+    let (stranger, _) = keypair_from(0x33);
+    let mut c = Chain::new();
+    let file = encode_batch_file(&[c.set(&sk, "a", "1", 0)]).unwrap();
+    let (at, _) = c.anchor(&stranger, &file, 0);
+    assert_eq!(c.outcome_at(at), RowOutcome::Dropped(DropReason::NotOwner));
+    c.write(Op::Config, "offchain", Some("off"), 1);
+    let (at, _) = c.anchor(&sk, &file, 0);
+    assert_eq!(
+        c.outcome_at(at),
+        RowOutcome::Dropped(DropReason::OffchainOff)
+    );
+    // Neither makes a reader wait for a file.
+    c.write(Op::Set, "after", Some("1"), 0);
+    assert_eq!(values(&c.replay()), [("after", "1")]);
+}
+
+#[test]
+fn a_file_that_is_not_what_its_anchor_says_is_dropped_whole() {
+    let (sk, _) = keypair();
+    let mut c = Chain::new();
+    let file = encode_batch_file(&[c.set(&sk, "a", "1", 0)]).unwrap();
+    let mut anchor = BatchAnchor::for_file(&file, ARWEAVE_ID).unwrap();
+    anchor.count = 2;
+    let (at, sha) = c.anchor_as(&sk, &anchor, 0);
+    c.files.0.insert(sha, file);
+    c.write(Op::Set, "after", Some("1"), 0);
+    assert_eq!(values(&c.replay()), [("after", "1")]);
+    assert_eq!(
+        c.outcome_at(at),
+        RowOutcome::Dropped(DropReason::InvalidBatchFile)
+    );
+}
+
+#[test]
+fn void_cancels_a_batch_whether_or_not_its_file_is_held() {
+    let (sk, _) = keypair();
+    let mut c = Chain::new();
+    let file = encode_batch_file(&[c.set(&sk, "a", "1", 0)]).unwrap();
+    let (at, sha) = c.anchor(&sk, &file, 0);
+    c.write(Op::Finalize, "", None, 0);
+    // After FINALIZE on purpose: a reader halted at the anchor can't see it.
+    let void = c.void(&sk, at);
+    // Broadcasting the anchor again does not bring the batch back.
+    let again = c.memos[at as usize - 1].clone();
+    c.mine(again);
+
+    let without = c.replay();
+    c.files.0.insert(sha, file);
+    let with = c.replay();
+    for state in [&without, &with] {
+        assert!(state.halted.is_none());
+        assert!(values(state).is_empty());
+        assert!(state.finalized);
+    }
+    assert_eq!(c.outcome_at(at), RowOutcome::Dropped(DropReason::Voided));
+    assert_eq!(c.outcome_at(void), RowOutcome::Applied);
+}
+
+#[test]
+fn a_voided_anchor_cannot_be_rebroadcast_without_finalize_either() {
+    let (sk, _) = keypair();
+    let mut c = Chain::new();
+    let file = encode_batch_file(&[c.set(&sk, "a", "1", 0)]).unwrap();
+    let (at, _) = c.anchor(&sk, &file, 0);
+    c.void(&sk, at);
+    let again = c.memos[at as usize - 1].clone();
+    let again = c.mine(again);
+    assert!(c.replay().halted.is_none());
+    assert!(matches!(
+        c.outcome_at(again),
+        RowOutcome::Dropped(DropReason::StaleVersion)
+    ));
+    // The owner can anchor the file again on purpose, at the next sequence.
+    let (fresh, _) = c.anchor(&sk, &file, 1);
+    assert_eq!(c.replay().halted.unwrap().at.height, Some(fresh));
+}
+
+#[test]
+fn void_is_judged_by_who_owned_the_database_at_the_anchor() {
+    let (sk, _) = keypair();
+    let (o_sk, o_pk) = keypair_from(0x33);
+    let mut c = Chain::new();
+    let early = {
+        // A VOID from before the anchor names a transaction that isn't there yet.
+        let next = c.memos.len() as u32 + 2;
+        c.void(&sk, next)
+    };
+    let file = encode_batch_file(&[c.set(&sk, "a", "1", 0)]).unwrap();
+    let (at, sha) = c.anchor(&sk, &file, 0);
+    assert_eq!(at, early + 1);
+    c.files.0.insert(sha, file);
+    // An owner added later was not one at the anchor, which a halted reader
+    // could not have learned.
+    c.write(Op::OwnerAdd, &pk_hex(&o_pk), None, 0);
+    c.void(&o_sk, at);
+    assert_eq!(values(&c.replay()), [("a", "1")]);
+    // The root was, even once it is removed.
+    let removal = op_memo(&o_sk, c.addr, Op::OwnerDel, &pk_hex(&keypair().1), None);
+    c.mine(removal);
+    c.void(&sk, at);
+    assert!(values(&c.replay()).is_empty());
+}
+
+#[test]
+fn open_writes_in_a_batch_do_not_owe_the_minimum() {
+    let (sk, _) = keypair();
+    let (w_sk, w_pk) = keypair_from(0x33);
+    let mut c = Chain::new();
+    c.write(Op::Config, "open_namespaces", Some("on"), 0);
+    c.write(Op::Config, "min_write_zat", Some("1000"), 0);
+    let mine = format!("{}bio", own_section(&pubkey_bech32(&w_pk)));
+    let ops = [c.set(&w_sk, &mine, "hi", 0), c.set(&w_sk, "plain", "x", 0)];
+    let file = encode_batch_file(&ops).unwrap();
+    let (_, sha) = c.anchor(&sk, &file, 0);
+    c.files.0.insert(sha, file);
+    assert_eq!(values(&c.replay()), [(mine.as_str(), "hi")]);
+}
+
+#[test]
+fn an_unconfirmed_batch_shows_its_ops_as_pending_and_never_halts() {
+    let (sk, pk) = keypair();
+    let mut c = Chain::new();
+    let file = encode_batch_file(&[c.set(&sk, "a", "1", 0)]).unwrap();
+    let (_, sha) = c.anchor(&sk, &file, 0);
+    let entries = || {
+        let last = c.memos.len() - 1;
+        c.memos.iter().enumerate().map(move |(i, m)| {
+            let status = if i == last {
+                WriteStatus::Confirming {
+                    done: 0,
+                    required: 3,
+                }
+            } else {
+                WriteStatus::Confirmed
+            };
+            (m.clone(), status)
+        })
+    };
+    let state = replay_with_seed(entries(), None, c.addr, &pk, false).unwrap();
+    assert!(state.halted.is_none());
+
+    let mut files = Files::default();
+    files.0.insert(sha, file);
+    let batches = BatchContext {
+        files: &files,
+        voids: &[],
+    };
+    let state = replay_with_batches(entries(), None, c.addr, &pk, false, batches).unwrap();
+    assert!(values(&state).is_empty());
+    assert_eq!(state.state["a"].pending.len(), 1);
 }

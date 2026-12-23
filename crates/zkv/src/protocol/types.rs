@@ -99,6 +99,14 @@ pub enum Op {
     /// order. See [`Setting`] for the settings and [`ConfigState`] for how a
     /// reader treats one it does not know.
     Config,
+    /// Anchor a file of signed data memos kept on Arweave, which every reader
+    /// replays at this position. Owner-only, and only under `CONFIG offchain
+    /// on`. Wire `key` is the file's SHA-256; see [`BatchAnchor`] for `value`.
+    Batch,
+    /// Cancel one `BATCH`, for every reader, as if it had never been anchored.
+    /// Wire `key` is the anchor's txid and `value` its output index. Judged by
+    /// the owners as of the anchor; see [`BatchVoid`].
+    Void,
 }
 
 impl Op {
@@ -115,6 +123,8 @@ impl Op {
             Op::Finalize => "FINALIZE",
             Op::Version => "VERSION",
             Op::Config => "CONFIG",
+            Op::Batch => "BATCH",
+            Op::Void => "VOID",
         }
     }
 
@@ -131,18 +141,27 @@ impl Op {
             "FINALIZE" => Some(Op::Finalize),
             "VERSION" => Some(Op::Version),
             "CONFIG" => Some(Op::Config),
+            "BATCH" => Some(Op::Batch),
+            "VOID" => Some(Op::Void),
             _ => None,
         }
     }
 
     /// True for the owner-only ops that are not per-key data writes:
-    /// the registry-management ops (`OWNER*`/`WRITER*`) plus `CONFIG` and
-    /// `FINALIZE`.
+    /// the registry-management ops (`OWNER*`/`WRITER*`) plus `CONFIG`, `BATCH`,
+    /// `VOID` and `FINALIZE`.
     /// These are honored only when signed by a current owner.
     pub fn is_management(self) -> bool {
         matches!(
             self,
-            Op::OwnerAdd | Op::OwnerDel | Op::WriterAdd | Op::WriterDel | Op::Config | Op::Finalize
+            Op::OwnerAdd
+                | Op::OwnerDel
+                | Op::WriterAdd
+                | Op::WriterDel
+                | Op::Config
+                | Op::Batch
+                | Op::Void
+                | Op::Finalize
         )
     }
 
@@ -153,8 +172,9 @@ impl Op {
 
     /// True for ops whose signing domain folds in a replay-protection version
     /// (per-key for data ops, per-target for the `OWNER*`/`WRITER*` management
-    /// ops, per-setting for `CONFIG`). `INIT`/`VERSION`/`FINALIZE` bind only the receiver, so they are not
-    /// version-CAS'd (FINALIZE is a one-way latch, so it needs no per-target
+    /// ops, per-setting for `CONFIG`, per-file for `BATCH`). `INIT`/`VERSION`/
+    /// `FINALIZE`/`VOID` bind only the receiver, so they are not version-CAS'd
+    /// (a VOID names one anchor, so repeating it changes nothing; FINALIZE is a one-way latch, so it needs no per-target
     /// sequence even though it is an owner-only management op).
     pub fn is_versioned(self) -> bool {
         matches!(
@@ -167,6 +187,7 @@ impl Op {
                 | Op::WriterAdd
                 | Op::WriterDel
                 | Op::Config
+                | Op::Batch
         )
     }
 
@@ -511,6 +532,10 @@ pub enum MemoFormat {
     MissingVersionFlag,
     /// A `CONFIG` carried no value.
     MissingConfigValue,
+    /// A `BATCH` whose hash, length, count or locators are not well formed.
+    BadBatchAnchor,
+    /// A `VOID` that does not name a txid and an output index.
+    BadVoidTarget,
     /// No signature line / the memo is too short to hold a signature.
     MissingSignature,
     /// The signature region is present but not 130 hex characters.
@@ -541,6 +566,11 @@ impl fmt::Display for MemoFormat {
             MemoFormat::MissingScope => write!(f, "WRITERADD requires a scope"),
             MemoFormat::MissingVersionFlag => write!(f, "VERSION requires block flags"),
             MemoFormat::MissingConfigValue => write!(f, "CONFIG requires a value"),
+            MemoFormat::BadBatchAnchor => write!(
+                f,
+                "BATCH requires a sha256, a length, a count and an ar:// address"
+            ),
+            MemoFormat::BadVoidTarget => write!(f, "VOID requires a txid and an output index"),
             MemoFormat::MissingSignature => write!(f, "missing signature"),
             MemoFormat::BadSignatureFraming => write!(f, "signature not 130 hex chars"),
             MemoFormat::SetlNonNumericLength => write!(f, "SETL length is not a number"),
@@ -618,6 +648,15 @@ pub enum DropReason {
     OutOfPrefix,
     /// A management op (`OWNER*`/`WRITER*`/`CONFIG`) not signed by a current owner.
     NotOwner,
+    /// A `BATCH` in a database without `CONFIG offchain on`.
+    OffchainOff,
+    /// A `BATCH` whose file is not a valid batch.
+    InvalidBatchFile,
+    /// A `BATCH` that an owner cancelled with a `VOID`.
+    Voided,
+    /// A `BATCH` whose file is not held locally. Not final: replay stopped here
+    /// and goes on once the file is fetched.
+    BatchFileMissing,
     /// An `OWNERDEL` that would remove the last remaining owner.
     LastOwnerProtected,
     /// A `WRITERADD` targeting a pubkey that is already an owner.
@@ -695,6 +734,12 @@ impl fmt::Display for DropReason {
             }
             DropReason::OutOfPrefix => write!(f, "key is outside the writer's prefix"),
             DropReason::NotOwner => write!(f, "management op not signed by an owner"),
+            DropReason::OffchainOff => write!(f, "the database does not take off-chain batches"),
+            DropReason::InvalidBatchFile => write!(f, "the batch file is not valid"),
+            DropReason::Voided => write!(f, "batch voided by an owner"),
+            DropReason::BatchFileMissing => {
+                write!(f, "waiting for the batch file; nothing after it is applied")
+            }
             DropReason::LastOwnerProtected => write!(f, "attempt to remove the last owner"),
             DropReason::WriterTargetIsOwner => write!(f, "writer target is already an owner"),
             DropReason::InvalidTargetPubkey => write!(f, "invalid target pubkey"),

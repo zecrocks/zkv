@@ -8,7 +8,7 @@
 //! partitioned into a *promotable* batch (mined deep enough to extend the
 //! snapshot) and a *live tail* (recent confirmed + mempool). The promotable
 //! batch is written into the snapshot in one transaction; the live tail
-//! flows through [`replay_with_seed`] on top of the snapshot's seed.
+//! flows through `protocol::replay_with_batches` on top of the snapshot's seed.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -23,11 +23,14 @@ use crate::{
     data::{get_db_paths, open_wallet_db, zkv_state_path},
     internal::{
         account::account_keys,
+        blobs::BlobStore,
         pending,
         protocol::{
-            history_entry_folding, history_entry_from_memo, management_counter, parse_text_memo,
-            render_memo_with_comment, replay_audit, replay_with_seed, AuditEntry, AuditResult,
-            HistoryEntry, HistoryResult, HistoryStatus, InitState, Op, ReplayEntry, ReplayResult,
+            history_entries_folding, history_entry_from_memo, management_counter, parse_batch_file,
+            parse_text_memo, payload_for, pubkey_bech32, recover_signer, render_memo_with_comment,
+            replay_audit_with_batches, replay_with_batches, AuditEntry, AuditResult, BatchAnchor,
+            BatchContext, BatchFiles, BatchVoid, Folder, HistoryEntry, HistoryResult,
+            HistoryStatus, InitState, MemoPosition, MemoRow, Op, ReplayEntry, ReplayResult,
             VersionState, WriteStatus,
         },
         snapshot::{self, PromoteRow, SeedKeys, SAFE_DEPTH},
@@ -47,6 +50,19 @@ struct DecodedRow {
     output_index: u32,
     /// Value (zatoshi) of the output that carried the memo.
     value: u64,
+}
+
+impl DecodedRow {
+    fn position(&self) -> MemoPosition {
+        MemoPosition {
+            height: self
+                .mined_height
+                .filter(|h| *h > 0)
+                .map(|h| u32::try_from(h).unwrap_or(u32::MAX)),
+            txid: txid_hex(&self.txid),
+            output_index: self.output_index,
+        }
+    }
 }
 
 /// The `v_tx_outputs.output_pool` codes for a database's shielded pool,
@@ -472,16 +488,58 @@ pub fn load_state_for(
 }
 
 /// The snapshot entries that replaying `memos` reads or changes: each data
-/// write's key, and each management op's counter.
-fn touched_ids<'a>(memos: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
-    memos
-        .filter_map(parse_text_memo)
-        .map(|cmd| {
-            if cmd.op.is_data() {
-                cmd.key
-            } else {
-                management_counter(cmd.op, &cmd.key)
-            }
+/// write's key, and each management op's counter. A batch touches its own
+/// counter and every key in its file.
+fn touched_ids<'a>(
+    memos: impl Iterator<Item = &'a str>,
+    files: &dyn BatchFiles,
+) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for cmd in memos.filter_map(parse_text_memo) {
+        if cmd.op.is_data() {
+            ids.insert(cmd.key);
+            continue;
+        }
+        ids.insert(management_counter(cmd.op, &cmd.key));
+        if cmd.op == Op::Batch {
+            let ops = files.load(&cmd.key).and_then(|f| parse_batch_file(&f));
+            ids.extend(
+                ops.unwrap_or_default()
+                    .iter()
+                    .filter_map(|op| parse_text_memo(op))
+                    .map(|op| op.key),
+            );
+        }
+    }
+    ids
+}
+
+/// The batches this database is waiting for: the one replay halted at, then
+/// every later one that an owner anchored, so they can be downloaded together.
+/// Empty when nothing is missing. Judged at one confirmation, the least at
+/// which any reader needs a file.
+pub fn missing_batches(db_name: &str) -> anyhow::Result<Vec<BatchAnchor>> {
+    Ok(load(db_name, 1, false, Some(&[]))?.missing)
+}
+
+/// The mined `VOID` memos in `decoded`. `settled_to` is the height up to which
+/// the snapshot may rely on one.
+fn collect_voids(
+    decoded: &[DecodedRow],
+    receiver: &str,
+    tip: u32,
+    min_confs: u32,
+    settled_to: u32,
+) -> Vec<BatchVoid> {
+    decoded
+        .iter()
+        .filter_map(|row| {
+            let at = row.position();
+            let height = at.height?;
+            let confs = tip.saturating_sub(height).saturating_add(1);
+            let settled = height <= settled_to;
+            let confirmed = settled || confs >= min_confs;
+            BatchVoid::from_memo(&row.text, receiver, at, confirmed, settled)
         })
         .collect()
 }
@@ -499,6 +557,24 @@ pub fn load_state_with_height(
     strict: bool,
     keys_wanted: Option<&[&str]>,
 ) -> anyhow::Result<(ReplayResult, u32)> {
+    let loaded = load(db_name, min_confs, strict, keys_wanted)?;
+    Ok((loaded.replay, loaded.tip))
+}
+
+/// What [`load`] returns.
+struct Loaded {
+    replay: ReplayResult,
+    tip: u32,
+    /// See [`missing_batches`].
+    missing: Vec<BatchAnchor>,
+}
+
+fn load(
+    db_name: &str,
+    min_confs: u32,
+    strict: bool,
+    keys_wanted: Option<&[&str]>,
+) -> anyhow::Result<Loaded> {
     let cfg = WalletConfig::read(db_name)?;
     let keys = account_keys(&cfg, db_name)?;
 
@@ -552,7 +628,7 @@ pub fn load_state_with_height(
     // all non-empty BLOBs.
     let conn = Connection::open(&db_data_path)?;
     crate::data::configure_sqlite(&conn)?;
-    let decoded = scan_memos_past_watermark(
+    let mut decoded = scan_memos_past_watermark(
         &conn,
         account_uuid_bytes.as_slice(),
         tip,
@@ -612,9 +688,69 @@ pub fn load_state_with_height(
             }
         }
     }
-    let mut promotable: Vec<PromoteRow> = Vec::new();
+
+    // A VOID acts at the anchor it names, so they are all collected up front. One
+    // that names a batch already in the snapshot means the snapshot is wrong:
+    // rebuild it, this time without that batch.
+    let files = BlobStore::open(db_name)?;
+    let mut voids = collect_voids(&decoded, &receiver_hex, tip, min_confs, promote_cutoff);
+    if snapshot::replayed_a_voided_batch(&snap, &voids)? {
+        tracing::warn!("an owner voided an off-chain batch; rebuilding the snapshot without it");
+        snapshot::wipe(&mut snap)?;
+        decoded = scan_memos_past_watermark(
+            &conn,
+            account_uuid_bytes.as_slice(),
+            tip,
+            &snapshot::Watermark::default(),
+            cfg.pool,
+        )?;
+        voids = collect_voids(&decoded, &receiver_hex, tip, min_confs, promote_cutoff);
+    }
+    let batches = BatchContext {
+        files: &files,
+        voids: &voids,
+    };
+
+    // The rows come in chain order, so the promotable ones are a prefix.
+    // Promotion can stop short of it, at a batch that is not settled yet; the
+    // rows it leaves are replayed in memory with the rest of the tail.
+    let promotable: Vec<PromoteRow> = decoded
+        .iter()
+        .map_while(|row| {
+            let mined_height = row.position().height.filter(|h| *h <= promote_cutoff)?;
+            Some(PromoteRow {
+                mined_height,
+                txid: row.txid.clone(),
+                output_index: row.output_index,
+                block_time: row
+                    .block_time
+                    .filter(|t| *t > 0)
+                    .map(|t| u32::try_from(t).unwrap_or(u32::MAX)),
+                memo_text: row.text.clone(),
+                paid: row.value,
+            })
+        })
+        .collect();
+    let promoted = snapshot::promote(&mut snap, &promotable, &receiver_hex, &pk, batches)?;
+    drop(promotable);
+
+    // Batches past the watermark whose file is not here, with who anchored them.
+    let absent: Vec<(BatchAnchor, String)> = decoded[promoted..]
+        .iter()
+        .filter(|row| row.position().height.is_some())
+        .filter_map(|row| {
+            let cmd = parse_text_memo(&row.text).filter(|c| c.op == Op::Batch)?;
+            let anchor = BatchAnchor::parse(&cmd.key, cmd.value.as_deref()?)?;
+            if files.has(&anchor.sha256) {
+                return None;
+            }
+            let signer = recover_signer(&payload_for(&receiver_hex, &cmd), &cmd.sig_hex)?;
+            Some((anchor, pubkey_bech32(&signer)))
+        })
+        .collect();
+
     let mut tail: Vec<ReplayEntry> = Vec::new();
-    for row in decoded {
+    for row in decoded.into_iter().skip(promoted) {
         let DecodedRow {
             text,
             mined_height,
@@ -632,19 +768,7 @@ pub fn load_state_with_height(
             .filter(|t| *t > 0)
             .map(|t| u32::try_from(t).unwrap_or(u32::MAX));
 
-        if let Some(h) = mined_u32 {
-            if h <= promote_cutoff {
-                promotable.push(PromoteRow {
-                    mined_height: h,
-                    txid: txid_bytes.clone(),
-                    output_index,
-                    block_time: block_time_u32,
-                    memo_text: text,
-                    paid,
-                });
-                continue;
-            }
-        }
+        let deep = mined_u32.is_some_and(|h| h <= promote_cutoff);
 
         // Tail row. Classify status the same way the original load_state did.
         let confs: u32 = if is_mempool {
@@ -666,7 +790,7 @@ pub fn load_state_with_height(
                 done: 0,
                 required: eff_confs,
             }
-        } else if confs >= eff_confs {
+        } else if deep || confs >= eff_confs {
             WriteStatus::Confirmed
         } else if is_self_sent {
             WriteStatus::Confirming {
@@ -686,26 +810,36 @@ pub fn load_state_with_height(
             txid: txid_hex(&txid_bytes),
             block_time: block_time_u32,
             paid,
+            mined_height: mined_u32,
+            output_index,
         });
     }
 
-    // Apply promotable batch to the snapshot in one transaction, then
-    // re-load the seed for the in-memory pass.
-    if !promotable.is_empty() {
-        snapshot::promote(&mut snap, &promotable, &receiver_hex, &pk)?;
-    }
     let seed = match keys_wanted {
         None => snapshot::load_seed(&snap, SeedKeys::All)?,
         Some(wanted) => {
-            let mut ids = touched_ids(tail.iter().map(|e| e.text.as_str()));
+            let mut ids = touched_ids(tail.iter().map(|e| e.text.as_str()), &files);
             ids.extend(wanted.iter().map(|k| (*k).to_owned()));
             snapshot::load_seed(&snap, SeedKeys::Only(&ids))?
         }
     };
     drop(snap);
 
-    let replay = replay_with_seed(tail, Some(seed), &receiver_hex, &pk, strict)?;
-    Ok((replay, tip))
+    let replay = replay_with_batches(tail, Some(seed), &receiver_hex, &pk, strict, batches)?;
+    let mut missing: Vec<BatchAnchor> = Vec::new();
+    if let Some(halted) = &replay.halted {
+        missing.push(halted.anchor.clone());
+        for (anchor, signer) in absent {
+            if replay.auth.is_owner(&signer) && missing.iter().all(|m| m.sha256 != anchor.sha256) {
+                missing.push(anchor);
+            }
+        }
+    }
+    Ok(Loaded {
+        replay,
+        tip,
+        missing,
+    })
 }
 
 /// In-flight-first rank for ordering: pending (0) above confirming (1)
@@ -799,13 +933,27 @@ pub fn load_history_page(
     // ---- LIVE: tail past the watermark + pending.toml (small) ----
     let conn = Connection::open(&db_data_path)?;
     crate::data::configure_sqlite(&conn)?;
-    let decoded = scan_memos_past_watermark(
+    let mut decoded = scan_memos_past_watermark(
         &conn,
         account_uuid_bytes.as_slice(),
         tip,
         &watermark,
         cfg.pool,
     )?;
+    // As in `load`: a voided batch cannot be taken out of the snapshot in place.
+    let files = BlobStore::open(db_name)?;
+    let mut voids = collect_voids(&decoded, &receiver_hex, tip, min_confs, 0);
+    if snapshot::replayed_a_voided_batch(&snap, &voids)? {
+        snapshot::wipe(&mut snap)?;
+        decoded = scan_memos_past_watermark(
+            &conn,
+            account_uuid_bytes.as_slice(),
+            tip,
+            &snapshot::Watermark::default(),
+            cfg.pool,
+        )?;
+        voids = collect_voids(&decoded, &receiver_hex, tip, min_confs, 0);
+    }
     // Seed the authorization registry / init flag / confirmed key-state from
     // the snapshot, then fold the live tail on top in chain order (below) so
     // each tail write is attributed to its real signer and `verified` reflects
@@ -814,9 +962,17 @@ pub fn load_history_page(
     // runs in chain order before the newest-first display sort. Only the keys
     // the tail touches are needed: the deep rows further down were judged when
     // they were promoted.
-    let ids = touched_ids(decoded.iter().map(|r| r.text.as_str()));
+    let ids = touched_ids(decoded.iter().map(|r| r.text.as_str()), &files);
     let mut seed = snapshot::load_seed(&snap, SeedKeys::Only(&ids))?;
     let mut live: Vec<HistoryEntry> = Vec::new();
+    let folder = Folder::new(
+        &receiver_hex,
+        &pk,
+        BatchContext {
+            files: &files,
+            voids: &voids,
+        },
+    );
     for row in decoded {
         let DecodedRow {
             text,
@@ -877,23 +1033,19 @@ pub fn load_history_page(
                 required: min_confs,
             },
         };
-        if let Some(entry) = history_entry_folding(
-            &receiver_hex,
-            &signer,
-            &text,
-            mined_u32,
-            timestamp,
-            txid_hex(&txid_bytes),
-            output_index,
+        let memo = MemoRow {
+            text: &text,
+            at: &MemoPosition {
+                height: mined_u32,
+                txid: txid_hex(&txid_bytes),
+                output_index,
+            },
+            status: &write_status,
+            block_time: timestamp,
             paid,
-            status,
-            &write_status,
-            &mut seed,
-        ) {
-            if key_matches(&entry.key, filter) {
-                live.push(entry);
-            }
-        }
+        };
+        let entries = history_entries_folding(&folder, &memo, &status, &mut seed);
+        live.extend(entries.into_iter().filter(|e| key_matches(&e.key, filter)));
     }
 
     // Merge pending.toml exactly like the read path: under min_confs >= 1 drop
@@ -952,20 +1104,18 @@ pub fn load_history_page(
             memo: entry.memo.clone(),
             fee: None,
             output_value: None,
+            batch: None,
         }));
     }
 
     // Newest-first, in-flight pinned on top. `live` is all newer than the
-    // deep (kv_history) rows, which `history_page` already returns DESC.
-    live.sort_by(|a, b| {
-        inflight_rank(&a.status)
-            .cmp(&inflight_rank(&b.status))
-            .then(
-                b.height
-                    .unwrap_or(u32::MAX)
-                    .cmp(&a.height.unwrap_or(u32::MAX)),
-            )
-            .then(b.output_index.cmp(&a.output_index))
+    // deep (kv_history) rows, which `history_page` already returns DESC. It was
+    // filled in chain order, which the stable sort keeps (reversed) within a
+    // block, so a page reads the same before and after its rows are promoted.
+    live.reverse();
+    live.sort_by_key(|e| {
+        let height = e.height.unwrap_or(u32::MAX);
+        (inflight_rank(&e.status), std::cmp::Reverse(height))
     });
 
     // Display-only op filter on the live tail. The auth fold above already saw
@@ -1040,6 +1190,7 @@ pub fn load_history_page(
             memo: Some(memo),
             fee: None,
             output_value: None,
+            batch: row.batch,
         })
     };
 
@@ -1137,7 +1288,7 @@ pub fn load_history_page(
 ///
 /// Unlike [`load_history_page`] (which pages the snapshot's `kv_history` of
 /// *applied* writes), this re-derives from **all** memos in the wallet DB via
-/// the shared [`replay_audit`] classifier, so it surfaces the rows that replay
+/// the shared [`replay_audit_with_batches`] classifier, so it surfaces the rows that replay
 /// *dropped*: malformed, bad-signature, unauthorized, wrong-network/foreign
 /// INIT, unsupported-version, etc. `O(total writes)`; meant for an explicit
 /// audit (`zkv history --include-invalid`), not the hot read path. Does not
@@ -1167,6 +1318,8 @@ pub fn load_audit(db_name: &str, min_confs: u32) -> anyhow::Result<AuditResult> 
         cfg.pool,
     )?;
 
+    let files = BlobStore::open(db_name)?;
+    let voids = collect_voids(&decoded, &receiver_hex, tip, min_confs, 0);
     let mut entries: Vec<AuditEntry> = Vec::new();
     for row in decoded {
         let is_mempool = row.mined_height.is_none_or(|h| h <= 0);
@@ -1201,10 +1354,20 @@ pub fn load_audit(db_name: &str, min_confs: u32) -> anyhow::Result<AuditResult> 
             text: row.text,
             status,
             paid: row.value,
+            output_index: row.output_index,
         });
     }
 
-    Ok(replay_audit(entries, &receiver_hex, &pk))
+    let batches = BatchContext {
+        files: &files,
+        voids: &voids,
+    };
+    Ok(replay_audit_with_batches(
+        entries,
+        &receiver_hex,
+        &pk,
+        batches,
+    ))
 }
 
 /// Fill each entry's `fee` and `output_value` from the wallet DB.
@@ -1793,6 +1956,7 @@ mod differential {
             memo: None,
             fee: None,
             output_value: None,
+            batch: None,
         }
     }
 

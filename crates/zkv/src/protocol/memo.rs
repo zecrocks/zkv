@@ -49,10 +49,10 @@ fn memo_line1(op: Op, key: &str, value: Option<&str>) -> String {
             Some(v) => format!("{WIRE_MAGIC} VERSION {key} {v}"),
             None => format!("{WIRE_MAGIC} VERSION {key}"),
         },
-        // CONFIG carries the setting's value the same way.
-        Op::Config => match value {
-            Some(v) => format!("{WIRE_MAGIC} CONFIG {key} {v}"),
-            None => format!("{WIRE_MAGIC} CONFIG {key}"),
+        // CONFIG, BATCH and VOID carry the rest of the line the same way.
+        Op::Config | Op::Batch | Op::Void => match value {
+            Some(v) => format!("{WIRE_MAGIC} {} {key} {v}", op.as_str()),
+            None => format!("{WIRE_MAGIC} {} {key}", op.as_str()),
         },
     }
 }
@@ -163,6 +163,8 @@ pub fn build_memo_with_comment(
         (Op::Finalize, Some(_)) => bail!("FINALIZE takes no value"),
         (Op::Version, None) => bail!("VERSION requires a block-flags value"),
         (Op::Config, None) => bail!("CONFIG requires a value"),
+        (Op::Batch, None) => bail!("BATCH requires a length, a count and a locator"),
+        (Op::Void, None) => bail!("VOID requires an output index"),
         _ => {}
     }
 
@@ -211,6 +213,8 @@ pub struct ZkvCommand {
 ///   the capability scope.
 /// - `CONFIG`: `"ZKV0 CONFIG <setting> <value>\n<sig>"`, the value being the rest
 ///   of the line (the same collapsed-newline fallback applies).
+/// - `BATCH`: `"ZKV0 BATCH <sha256> <len> <count> <locator>...\n<sig>"` and
+///   `VOID`: `"ZKV0 VOID <txid> <output_index>\n<sig>"`, with the same fallback.
 /// - `FINALIZE`: `"ZKV0 FINALIZE\n<sig>"` (header-only, carrying no key and
 ///   no value; the same collapsed-newline fallback applies).
 /// - `SETL`: `"ZKV0 SETL KEY <byte_len>\n<value bytes>\n<sig>"`.
@@ -262,6 +266,15 @@ pub fn parse_text_memo_detailed(text: &str) -> Result<ZkvCommand, MemoReject> {
         // memo to a single line. `SETL` is rejected here on principle (above).
         parse_collapsed(body)?
     };
+    // The value of these two is structured, and there is nothing to defer to a
+    // later stage: a bad one names no file or no batch.
+    let value = cmd.value.as_deref().unwrap_or("");
+    if cmd.op == Op::Batch && BatchAnchor::parse(&cmd.key, value).is_none() {
+        return Err(MemoReject::Malformed(MemoFormat::BadBatchAnchor));
+    }
+    if cmd.op == Op::Void && parse_void(&cmd.key, value).is_none() {
+        return Err(MemoReject::Malformed(MemoFormat::BadVoidTarget));
+    }
     cmd.comment = comment;
     Ok(cmd)
 }
@@ -433,8 +446,9 @@ fn parse_two_section(line1: &str, rest: &str) -> Result<ZkvCommand, MemoReject> 
             let (seq, sig) = parse_trailing_sig(rest)?;
             (Some(v.to_owned()), seq, sig)
         }
-        // INIT: trailing tokens (reserved for future config) are optional.
-        Op::Init => {
+        // INIT: trailing tokens (reserved for future config) are optional. BATCH
+        // and VOID are checked by the caller.
+        Op::Init | Op::Batch | Op::Void => {
             let echo = tokens.next().map(|s| s.to_owned());
             let (seq, sig) = parse_trailing_sig(rest)?;
             (echo, seq, sig)
@@ -573,7 +587,7 @@ fn parse_collapsed(text: &str) -> Result<ZkvCommand, MemoReject> {
             }
             None
         }
-        Op::Init => tokens.next().map(|s| s.to_owned()),
+        Op::Init | Op::Batch | Op::Void => tokens.next().map(|s| s.to_owned()),
         // FINALIZE returned early above (it has no key to reach this match).
         Op::Finalize => unreachable!("FINALIZE is handled before the key parse"),
     };

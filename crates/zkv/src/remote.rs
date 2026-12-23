@@ -291,6 +291,16 @@ pub struct ConnectionArgs {
     pub connection: ConnectionMode,
 }
 
+impl ConnectionArgs {
+    /// The SOCKS5 proxy this connection goes through, if any.
+    pub(crate) fn socks_proxy(&self) -> Option<SocketAddr> {
+        match self.connection {
+            ConnectionMode::Direct => None,
+            ConnectionMode::SocksProxy(addr) => Some(addr),
+        }
+    }
+}
+
 impl Default for ConnectionArgs {
     fn default() -> Self {
         Self {

@@ -13,6 +13,10 @@ const CONFIG_ON: &str = "on";
 /// (`target_versions`), whose other entries are `zkvid1…` target pubkeys.
 const CONFIG_VERSION_PREFIX: &str = "config:";
 
+/// The same for a batch, counted by its file's hash. This is what stops anyone
+/// from bringing a voided batch back by broadcasting its anchor again.
+const BATCH_VERSION_PREFIX: &str = "batch:";
+
 /// A database setting this build understands, changed by `ZKV0 CONFIG`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Setting {
@@ -24,17 +28,25 @@ pub enum Setting {
     /// the database's address, so the payment goes to the database's operator.
     /// Owners and granted writers are exempt.
     MinWriteZat,
+    /// `offchain on`: owners may anchor files of signed writes kept on Arweave
+    /// (`BATCH`), and every reader must fetch and replay them.
+    Offchain,
 }
 
 impl Setting {
     /// Every setting this build understands, in display order.
-    pub const ALL: [Setting; 2] = [Setting::OpenNamespaces, Setting::MinWriteZat];
+    pub const ALL: [Setting; 3] = [
+        Setting::OpenNamespaces,
+        Setting::MinWriteZat,
+        Setting::Offchain,
+    ];
 
     /// The setting's name on the wire.
     pub fn as_str(self) -> &'static str {
         match self {
             Setting::OpenNamespaces => "open_namespaces",
             Setting::MinWriteZat => "min_write_zat",
+            Setting::Offchain => "offchain",
         }
     }
 
@@ -45,7 +57,7 @@ impl Setting {
     /// The values the setting takes, for help and error text.
     pub fn expects(self) -> &'static str {
         match self {
-            Setting::OpenNamespaces => "`on` or `off`",
+            Setting::OpenNamespaces | Setting::Offchain => "`on` or `off`",
             Setting::MinWriteZat => "a whole number of zatoshi, or `off`",
         }
     }
@@ -55,7 +67,7 @@ impl Setting {
     pub fn accepts(self, value: &str) -> bool {
         value == CONFIG_OFF
             || match self {
-                Setting::OpenNamespaces => value == CONFIG_ON,
+                Setting::OpenNamespaces | Setting::Offchain => value == CONFIG_ON,
                 Setting::MinWriteZat => parse_zat(value).is_some(),
             }
     }
@@ -106,6 +118,11 @@ impl ConfigState {
         self.value(Setting::OpenNamespaces) == CONFIG_ON
     }
 
+    /// Whether owners may anchor off-chain batches.
+    pub fn offchain(&self) -> bool {
+        self.value(Setting::Offchain) == CONFIG_ON
+    }
+
     /// The least an open write must pay, in zatoshi. 0 when unset.
     pub fn min_write_zat(&self) -> u64 {
         parse_zat(self.value(Setting::MinWriteZat)).unwrap_or(0)
@@ -138,11 +155,12 @@ pub fn in_own_section(signer: &str, key: &str) -> bool {
 
 /// The entry in the management replay counters (`target_versions`) that a
 /// management op's wire `key` counts against: the target pubkey as written, or
-/// for `CONFIG` the setting name behind a prefix no pubkey can carry, so
-/// neither kind can advance the other's counter.
+/// for `CONFIG` and `BATCH` the setting or file hash behind a prefix no pubkey
+/// can carry, so no kind can advance another's counter.
 pub(crate) fn management_counter(op: Op, key: &str) -> String {
     match op {
         Op::Config => format!("{CONFIG_VERSION_PREFIX}{key}"),
+        Op::Batch => format!("{BATCH_VERSION_PREFIX}{key}"),
         _ => key.to_owned(),
     }
 }

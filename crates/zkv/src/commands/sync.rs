@@ -96,10 +96,15 @@ impl Command {
         // INIT broadcasting lives in `zkv init` (re-run it on a funded but
         // uninitialized database to finalize). The only side output here is an
         // advisory version-upgrade warning if the database now requires a newer
-        // client epoch.
+        // client epoch, or a missing off-chain batch file.
         let result = load_state_for(&name, INIT_CONFIRMATIONS, false, &[])?;
         if let Some(warning) = result.version.upgrade_warning() {
             ui::warn(warning);
+        }
+        if let Some(halted) = &result.halted {
+            ui::warn(format!(
+                "{halted}; reads show the database as it was before that batch"
+            ));
         }
         Ok(())
     }

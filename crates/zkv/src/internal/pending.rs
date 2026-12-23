@@ -101,8 +101,13 @@ fn write_all(db: &str, entries: &[PendingEntry]) -> Result<()> {
 
 /// Append one entry. Read-modify-write to a tempfile + atomic rename.
 pub fn append(db: &str, entry: PendingEntry) -> Result<()> {
+    append_all(db, vec![entry])
+}
+
+/// Append several entries in one rewrite of the file.
+pub fn append_all(db: &str, new: Vec<PendingEntry>) -> Result<()> {
     let mut entries = load(db)?;
-    entries.push(entry);
+    entries.extend(new);
     write_all(db, &entries)
 }
 

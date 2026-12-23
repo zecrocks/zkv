@@ -222,6 +222,9 @@ pub struct Engine {
     app: zecd::config::AppConfig,
     /// The running node, started on first use. `None` until then, and again
     /// after `Engine::shutdown`.
+    /// How zkv itself reaches the network for this database, for the fetches
+    /// the node does not make (off-chain batch files).
+    conn: ConnectionArgs,
     node: tokio::sync::Mutex<Option<Arc<Node>>>,
     busy_wait: Option<Duration>,
     /// Live progress per wallet, for a caller rendering it. An own-node engine
@@ -302,6 +305,7 @@ impl Engine {
             cfg,
             kind: EngineKind::Own,
             app,
+            conn: conn.clone(),
             node: tokio::sync::Mutex::new(None),
             busy_wait: Some(DEFAULT_BUSY_WAIT),
             progress: Default::default(),
@@ -335,6 +339,11 @@ impl Engine {
     /// What this node serves; see [`EngineKind`].
     pub fn kind(&self) -> &EngineKind {
         &self.kind
+    }
+
+    /// How this engine's database reaches the network.
+    pub fn connection(&self) -> &ConnectionArgs {
+        &self.conn
     }
 
     /// The database this engine belongs to.

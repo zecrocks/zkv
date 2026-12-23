@@ -131,10 +131,11 @@ pub fn signing_domain(receiver: &str, op: Op, seq: u64) -> String {
         | Op::OwnerDel
         | Op::WriterAdd
         | Op::WriterDel
-        | Op::Config => format!("{receiver}:{seq}"),
-        // INIT/VERSION/FINALIZE are not version-CAS'd (INIT is first-valid-wins;
+        | Op::Config
+        | Op::Batch => format!("{receiver}:{seq}"),
+        // These are not version-CAS'd (INIT is first-valid-wins; VOID is idempotent;
         // VERSION uses its own transition rule; FINALIZE is a one-way latch).
-        Op::Init | Op::Version | Op::Finalize => receiver.to_owned(),
+        Op::Init | Op::Version | Op::Finalize | Op::Void => receiver.to_owned(),
     }
 }
 

@@ -53,6 +53,7 @@ impl From<ZkvError> for CmdError {
             InsufficientFunds { .. } => "insufficient_funds",
             ClientUpgradeRequired { .. } => "client_upgrade_required",
             UnsupportedConfig { .. } => "unsupported_config",
+            BatchUnavailable(_) => "batch_unavailable",
             Other(_) => "error",
         };
         let (available, required, pending) = match &e {

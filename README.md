@@ -112,6 +112,8 @@ roles writer add <pubkey> <scope> [--prefix <p>] | remove <pubkey>
 
 # admin (owner-only)
 admin config [<setting> [<value>]]  show or change the db's settings
+admin batch build <writes.jsonl> --out <file> | check <file> | anchor <file> <arweave-id> | void <txid> <n>
+                          many writes for one memo, in a file on Arweave
 admin finalize            permanently seal the db
 admin sign   <op> ...     sign a memo, print, don't broadcast
 admin verify <memo>       verify signature/authorization
@@ -156,6 +158,8 @@ ZKV0 OWNERDEL  <pubkey>              owner only; revoke owner (last owner kept)
 ZKV0 WRITERADD <pubkey> <scope> [<prefix>]  owner only; grant/overwrite scoped writer
 ZKV0 WRITERDEL <pubkey>              owner only; revoke writer
 ZKV0 CONFIG    <setting> <value>     owner only; change a database setting
+ZKV0 BATCH     <sha256> <len> <count> <ar://id> ...  owner only; replay a file of signed writes
+ZKV0 VOID      <txid> <output_index> owner only; cancel a BATCH
 ZKV0 FINALIZE                        owner only; seal db; all later writes drop
 ZKV0 VERSION   <n> <flags>           owner only; gate client epoch (honor-only)
 ```
@@ -171,7 +175,7 @@ signature. The signature covers
   rotated UFVK is a different, empty database. Cross-database and cross-network
   replay are impossible by construction.
 - **Replay protection** folds a per-key (data ops), per-target (management
-  ops) or per-setting (`CONFIG`) compare-and-swap sequence into the domain. Honored within a
+  ops), per-setting (`CONFIG`) or per-file (`BATCH`) compare-and-swap sequence into the domain. Honored within a
   bounded-forward window `current ..= current+256`: a verbatim re-broadcast
   (below the window) drops as `StaleVersion`; the forward slack keeps an
   in-flight write from stranding later ones; the bound blocks freeze-by-jump.
@@ -239,6 +243,36 @@ that point on without touching what was already written.
   so a client that meets one it does not know refuses to read or write rather
   than show state others would disagree with. `zkv admin config` still works
   there, and `off` clears any setting.
+
+**Off-chain batches.** One memo can stand for thousands of writes. The writes are
+signed one by one as usual, put in a file, and the file goes on
+[Arweave](https://arweave.org); the chain carries its hash:
+
+```
+zkv admin config offchain on                          # off by default
+zkv admin batch build writes.jsonl --out batch.zkv    # sign; see --help for the format
+#   upload batch.zkv to Arweave as it is
+zkv admin batch anchor batch.zkv <arweave-id>         # one transaction
+```
+
+Once `offchain` is on, every reader has to download each batch and replay it at
+the point where its `BATCH` memo landed. Files are fetched from public Arweave
+gateways during a sync (through `--connection socks5://` if you use it) and
+checked against the hash, so a gateway can withhold a file but not alter one.
+`ZKV_ARWEAVE_GATEWAYS` replaces the built-in list with your own, comma-separated.
+
+- **Turning this on makes the database depend on Arweave.** A reader that cannot
+  get a file does not guess: it shows the database as it was just before that
+  batch, with a warning, and refuses to write. `batch anchor` will not broadcast
+  until a gateway serves the file back.
+- **`VOID` is the way out.** If a file is lost, an owner cancels its batch with
+  `zkv admin batch void <txid> <output_index>`, and everyone carries on as if the
+  batch had been empty. Only someone who was an owner when the batch was anchored
+  can do that, it works even after `FINALIZE`, and it cannot be undone.
+- A batch holds `SET` and `DEL` only, up to 1 MiB. It may include writes other
+  people signed; those need a grant or open writes as usual, but owe no minimum
+  payment, because an owner chose to include them.
+- Shallow reads do not download batches; they warn when they pass one.
 
 **Read.** Filter memos to the UFVK and the database's pool, drop bad signatures,
 sort by `(mined_height, txid, output_index)`, replay SET/DEL into a map, but
@@ -312,7 +346,7 @@ skips it. Library consumers use `zkv::shallow::ShallowClient`
   rebroadcast tell.
 - **Delegated writers show `verified: false`** (the owner/writer registry
   needs a full replay), and so do open writes; their writes never win a key.
-- **Role/lifecycle changes are not applied.** OWNER*/WRITER*/CONFIG/FINALIZE/VERSION
+- **Role/lifecycle changes are not applied.** OWNER*/WRITER*/CONFIG/BATCH/VOID/FINALIZE/VERSION
   memos in the window surface as warnings only.
 - **lightwalletd is trusted for completeness**: it can't forge values, but it
   can omit blocks or transactions.

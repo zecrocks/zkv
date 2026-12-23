@@ -96,7 +96,8 @@ pub enum ShallowWarning {
     /// A management / FINALIZE / VERSION memo was seen in the window. Shallow
     /// cannot safely apply registry or lifecycle changes (it has no confirmed
     /// base state to apply them to), so authority may have changed: full sync
-    /// to be sure.
+    /// to be sure. The same goes for BATCH and VOID: shallow does not download
+    /// off-chain batches, so writes in one are missing here.
     ManagementSeen {
         #[serde(serialize_with = "ser_op")]
         op: Op,

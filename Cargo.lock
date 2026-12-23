@@ -8313,6 +8313,7 @@ dependencies = [
  "bip0039 0.12.0",
  "clap",
  "flate2",
+ "futures-util",
  "hex",
  "hyper-util",
  "nonempty",

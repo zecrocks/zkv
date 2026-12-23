@@ -227,6 +227,8 @@ fn key_label(op: Op) -> &'static str {
         Op::OwnerAdd | Op::OwnerDel | Op::WriterAdd | Op::WriterDel => "Target",
         Op::Version => "Version",
         Op::Config => "Setting",
+        Op::Batch => "File hash",
+        Op::Void => "Transaction",
         _ => "Key",
     }
 }

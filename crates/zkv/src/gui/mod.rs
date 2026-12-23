@@ -904,6 +904,7 @@ impl From<ZkvError> for ApiError {
             ZkvError::UnsupportedConfig { .. } => {
                 (StatusCode::UPGRADE_REQUIRED, "unsupported_config")
             }
+            ZkvError::BatchUnavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "batch_unavailable"),
             ZkvError::Other(_) => (StatusCode::INTERNAL_SERVER_ERROR, "error"),
         };
         let (available, required, pending) = match &e {

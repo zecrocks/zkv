@@ -287,7 +287,8 @@ pub struct DbDetail {
     pub blocks_write: bool,
     /// The most recent background auto-sync failure for this db, as a
     /// display-ready sentence (see [`friendly_sync_error`]), or `None` if the
-    /// last sync succeeded. Surfaced as a non-blocking warning in the keys
+    /// last sync succeeded; also set while an off-chain batch file is missing.
+    /// Surfaced as a non-blocking warning in the keys
     /// panel so background failures don't stay hidden in the terminal.
     pub sync_error: Option<String>,
 }
@@ -1000,7 +1001,14 @@ impl Engine {
                 blocks_sync: result.version.blocks_sync(),
                 blocks_read: result.version.blocks_read(),
                 blocks_write: result.version.blocks_write(),
-                sync_error,
+                // Being stopped at an off-chain batch is a sync that got no
+                // further, so it is reported the same way.
+                sync_error: sync_error.or_else(|| {
+                    let halted = result.halted.as_ref()?;
+                    Some(format!(
+                        "Showing the state before an off-chain batch: {halted}"
+                    ))
+                }),
             })
         })
         .await
@@ -2631,6 +2639,7 @@ mod tests {
             memo: Some("ZKV0 SET k v\n<sig>".to_owned()),
             fee: Some(10_000),
             output_value: None,
+            batch: None,
         };
         // The facade already orders newest-first with in-flight pinned;
         // history_resp keeps that order and just maps + passes paging through.
@@ -2687,9 +2696,11 @@ mod tests {
             raw: String::new(),
             signer: None,
             outcome,
+            batch: None,
         };
         // Chain order (oldest-first): a mix of applied / pending / dropped.
         let audit = AuditResult {
+            halted: None,
             rows: vec![
                 row(1, Op::Set, "a", RowOutcome::Applied),
                 row(

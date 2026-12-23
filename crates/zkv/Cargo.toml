@@ -53,11 +53,18 @@ toml = "0.8"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 # Async + network
+futures-util = { version = "0.3", default-features = false }
 hyper-util = { version = "0.1", features = ["tokio"] }
 tokio = { workspace = true, features = ["fs", "io-std", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-socks = "0.5"
 tonic = { version = "0.14", features = ["gzip", "tls-ring", "tls-webpki-roots"] }
 tower = { workspace = true }
+# Downloads off-chain batch files from Arweave gateways, and (GUI) asks the
+# hosted faucet for funds from the Rust side, so the request is not subject to
+# browser CORS and its failures show under RUST_LOG. rustls + webpki-roots
+# matches the project's TLS stack, avoiding OpenSSL; `socks` honors
+# `--connection socks5://`.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots", "socks"] }
 
 # Key derivation
 bip0039 = { version = "0.12", features = ["std", "all-languages"] }
@@ -99,12 +106,6 @@ terminal_size = { version = "0.4", optional = true }
 # that don't serve the web UI don't pull axum into their dependency tree.
 # Mirrors the HTTP stack the sibling `zkv-faucet` crate already uses.
 axum = { workspace = true, features = ["query"], optional = true }
-
-# GUI-only. The "Use our faucet" buttons POST to the hosted faucet from the
-# Rust backend (not the SPA), so the request isn't subject to browser CORS and
-# its failures are visible under RUST_LOG. rustls + webpki-roots matches the
-# project's TLS stack (tonic's tls-ring/tls-webpki-roots), avoiding OpenSSL.
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"], optional = true }
 
 # GUI-only. Decompresses the build-time-generated third-party license bundle,
 # which is embedded gzip-compressed (~96% smaller than the raw text) and
@@ -151,7 +152,7 @@ cli = ["dep:clap", "dep:qrcode", "dep:terminal_size", "default-subscriber"]
 # codes rendered server-side). Independent of `cli` at the library level
 # (the `zkv gui` *command* additionally needs `cli`, which the binary always
 # has via `required-features`).
-gui = ["dep:axum", "dep:qrcode", "dep:flate2", "dep:reqwest"]
+gui = ["dep:axum", "dep:qrcode", "dep:flate2"]
 # Opt-in (NOT default): enables the native desktop window behind `zkv gui`
 # (a Tauri webview onto the `gui` server). Pulls in `tauri` + `tauri-build`
 # and, on Linux, requires system webview dev libraries to compile

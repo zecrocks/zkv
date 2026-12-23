@@ -88,9 +88,10 @@ use std::collections::HashSet;
 
 pub use crate::internal::funding::{FundingDirection, FundingResult, FundingTx};
 pub use crate::protocol::{
-    AuditResult, AuditRow, AuthRegistry, Authority, BlockCap, BlockSet, ConfigState, DropReason,
-    HistoryEntry, HistoryResult, HistoryStatus, InitState, KeyPrefix, MemoFormat, ReplayResult,
-    RevokedRole, RowOutcome, Scope, Setting, VersionState, MAX_DB_VERSION,
+    AuditResult, AuditRow, AuthRegistry, Authority, BatchAnchor, BatchRef, BlockCap, BlockSet,
+    ConfigState, DropReason, HaltedBatch, HistoryEntry, HistoryResult, HistoryStatus, InitState,
+    KeyPrefix, MemoFormat, ReplayResult, RevokedRole, RowOutcome, Scope, Setting, VersionState,
+    MAX_DB_VERSION,
 };
 
 use zcash_keys::keys::UnifiedFullViewingKey;
@@ -101,6 +102,7 @@ use crate::{
     data::{db_dir, init_dbs, Network},
     internal::{
         account::account_keys,
+        blobs::{BlobStore, Fetcher},
         funding::load_funding,
         pending,
         protocol::PendingOp,
@@ -111,10 +113,14 @@ use crate::{
         sync::{read_sync, CancelFlag, NEAR_TIP_TOLERANCE},
         write::{
             broadcast_init, manage_and_broadcast, prepare, prepare_init, prepare_management,
-            write_and_broadcast, write_many_and_broadcast, BatchItem, PreparedWrite, WriteError,
+            record_pending_batch, sign_batch_ops, write_and_broadcast, write_many_and_broadcast,
+            BatchItem, PreparedWrite, WriteError,
         },
     },
-    protocol::{network_from_type, parse_zkv_addr, receiver_domain, Op},
+    protocol::{
+        encode_batch_file, network_from_type, parse_batch_file, parse_text_memo, parse_zkv_addr,
+        preview_batch, receiver_domain, Op,
+    },
     remote::ConnectionArgs,
 };
 
@@ -172,6 +178,24 @@ impl WriteOp {
         }
         self
     }
+}
+
+/// One entry of an off-chain batch; see [`Database::build_batch`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BatchEntry {
+    /// A write for this database's key to sign.
+    Write(WriteOp),
+    /// A `SET` or `DEL` memo that someone else already signed, included as it is.
+    Signed(String),
+}
+
+/// What one op of a batch file would do; see [`Database::check_batch`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchOutcome {
+    pub key: String,
+    /// The signed memo, as it is in the file.
+    pub memo: String,
+    pub outcome: RowOutcome,
 }
 
 /// Confirmation depth for reads.
@@ -348,6 +372,14 @@ pub enum ZkvError {
         .settings.join(", ")
     )]
     UnsupportedConfig { settings: Vec<String> },
+
+    /// The database has an off-chain batch whose file could not be fetched, so
+    /// this build does not know what came after it and will not sign writes on
+    /// top. Holds which batch. Reads still work, as of just before the batch
+    /// ([`ReplayResult::halted`]). Clears once a sync gets the file or an owner
+    /// voids the batch ([`Database::void_batch`]).
+    #[error("{0}")]
+    BatchUnavailable(String),
 
     /// Catch-all for errors not yet captured by a structured variant.
     #[error(transparent)]
@@ -1115,11 +1147,18 @@ impl Database {
                 .map_err(ZkvError::Other)?;
         require_supported_config(&replay.config)?;
         merge_pending(&self.name, &mut replay, min_confs);
+        // Stopped at a batch it could not read, the state is only as new as the
+        // block before it.
+        let halted_at = replay.halted.as_ref().and_then(|h| h.at.height);
+        let as_of = halted_at.map(|h| h.saturating_sub(1));
         Ok(ReadResult {
             replay,
             // `load_state_with_height` reports tip 0 for a never-synced
             // wallet; surface that as "no height yet" rather than block 0.
-            as_of_height: (tip != 0).then_some(tip),
+            as_of_height: match &as_of {
+                Some(before_batch) => Some(*before_batch),
+                None => (tip != 0).then_some(tip),
+            },
         })
     }
 
@@ -1552,6 +1591,104 @@ impl Database {
             .await
     }
 
+    /// Sign an off-chain batch: a file of many writes that costs one on-chain
+    /// memo however many it holds. Entries are replayed in the order given.
+    ///
+    /// Nothing is broadcast. Upload the returned bytes to Arweave, then hand
+    /// them to [`Database::anchor_batch`]. The writes are signed against the
+    /// state as of now, so a change to the same keys in between makes them
+    /// stale; does not sync first.
+    pub fn build_batch(&self, entries: &[BatchEntry]) -> Result<Vec<u8>> {
+        let own: Vec<BatchItem> = entries
+            .iter()
+            .filter_map(|e| match e {
+                BatchEntry::Write(op) => Some(batch_item(op)),
+                BatchEntry::Signed(_) => None,
+            })
+            .collect();
+        let mut signed = Vec::new();
+        if !own.is_empty() {
+            self.require_signer()?;
+            signed =
+                sign_batch_ops(&self.name, self.signer_name(), &own).map_err(map_write_error)?;
+        }
+        let mut signed = signed.into_iter();
+        let memos: Vec<String> = entries
+            .iter()
+            .filter_map(|e| match e {
+                BatchEntry::Write(_) => signed.next(),
+                BatchEntry::Signed(memo) => Some(memo.clone()),
+            })
+            .collect();
+        encode_batch_file(&memos).map_err(ZkvError::Other)
+    }
+
+    /// Judge every op of a batch file as if it were anchored now. Does not sync
+    /// first.
+    pub fn check_batch(&self, file: &[u8]) -> Result<Vec<BatchOutcome>> {
+        let memos = parse_batch_file(file)
+            .ok_or_else(|| ZkvError::Other(anyhow::anyhow!("not a valid zkv batch file")))?;
+        let keys: Vec<String> = memos
+            .iter()
+            .filter_map(|m| parse_text_memo(m))
+            .map(|cmd| cmd.key)
+            .collect();
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let state = load_state_for(&self.name, 1, false, &keys).map_err(ZkvError::Other)?;
+        let account = account_keys(&self.cfg, &self.name).map_err(ZkvError::Other)?;
+        let outcomes = preview_batch(&memos, &self.receiver()?, &account.verifying_pubkey, &state);
+        Ok(memos
+            .into_iter()
+            .zip(outcomes)
+            .map(|(memo, (key, outcome))| BatchOutcome { key, memo, outcome })
+            .collect())
+    }
+
+    /// Put a batch on chain: broadcast the `BATCH` memo that makes every reader
+    /// replay `file`, stored on Arweave as `arweave_id`. Owner-only, and the
+    /// database has to have `CONFIG offchain on`. Returns the txid.
+    ///
+    /// Refuses until the file can be downloaded, because readers stop at a batch
+    /// whose file they cannot get, and that would make the database unreadable
+    /// past this point for everyone.
+    pub async fn anchor_batch(&self, file: &[u8], arweave_id: &str) -> Result<String> {
+        let anchor = BatchAnchor::for_file(file, arweave_id).map_err(ZkvError::Other)?;
+        self.require_signer()?;
+        self.sync().await?;
+        let outcomes = self.check_batch(file)?;
+        let fetcher = Fetcher::new(&self.conn).map_err(ZkvError::Other)?;
+        fetcher.fetch(&anchor).await.map_err(|e| {
+            ZkvError::Other(e.context(
+                "the file cannot be read back from Arweave yet, so the batch was not anchored; \
+                 a new upload can take a few minutes to appear",
+            ))
+        })?;
+        BlobStore::open(&self.name)
+            .and_then(|store| store.store(file))
+            .map_err(ZkvError::Other)?;
+        let txid = self
+            .do_manage(false, Op::Batch, &anchor.sha256, Some(anchor.to_value()))
+            .await?;
+        let applied: Vec<&str> = outcomes
+            .iter()
+            .filter(|o| o.outcome == RowOutcome::Applied)
+            .map(|o| o.memo.as_str())
+            .collect();
+        record_pending_batch(&self.name, &txid, &applied);
+        Ok(txid)
+    }
+
+    /// Cancel an anchored batch, named by the transaction and output of its
+    /// `BATCH` memo: readers replay the database as if the batch had been empty.
+    /// This is how an owner recovers when a batch's file is gone, and unlike
+    /// every other write it works while the database is halted at that batch,
+    /// and after `FINALIZE`. It needs an owner as of the anchor. It cannot be
+    /// undone. Returns the txid.
+    pub async fn void_batch(&self, txid: &str, output_index: u32) -> Result<String> {
+        self.do_manage(false, Op::Void, txid, Some(output_index.to_string()))
+            .await
+    }
+
     /// The tombstones of the authorization registry: pubkeys that once held
     /// owner/writer authority and were since revoked (and not re-granted),
     /// each with its revocation provenance (when, and the owner who signed
@@ -1711,29 +1848,7 @@ impl Database {
                 "write_many: empty batch (nothing to write)"
             )));
         }
-        // Resolve each public WriteOp to an internal BatchItem, picking the SET
-        // wire form per value (matching Database::set).
-        let items: Vec<BatchItem> = ops
-            .iter()
-            .map(|op| match op {
-                WriteOp::Set {
-                    key,
-                    value,
-                    comment,
-                } => BatchItem {
-                    op: Op::set_for_value(value),
-                    key,
-                    value: Some(value),
-                    comment: comment.as_deref(),
-                },
-                WriteOp::Del { key, comment } => BatchItem {
-                    op: Op::Del,
-                    key,
-                    value: None,
-                    comment: comment.as_deref(),
-                },
-            })
-            .collect();
+        let items: Vec<BatchItem> = ops.iter().map(batch_item).collect();
         let engine = self.write_engine(no_sync).await?;
         let out = write_many_and_broadcast(&self.name, self.signer_name(), engine, no_sync, &items)
             .await
@@ -1991,6 +2106,29 @@ pub(crate) fn map_engine_error(e: crate::engine::EngineError) -> ZkvError {
     }
 }
 
+/// Resolve a public [`WriteOp`] to an internal [`BatchItem`], picking the SET
+/// wire form per value (matching [`Database::set`]).
+fn batch_item(op: &WriteOp) -> BatchItem<'_> {
+    match op {
+        WriteOp::Set {
+            key,
+            value,
+            comment,
+        } => BatchItem {
+            op: Op::set_for_value(value),
+            key,
+            value: Some(value),
+            comment: comment.as_deref(),
+        },
+        WriteOp::Del { key, comment } => BatchItem {
+            op: Op::Del,
+            key,
+            value: None,
+            comment: comment.as_deref(),
+        },
+    }
+}
+
 fn map_write_error(e: anyhow::Error) -> ZkvError {
     let Some(we) = e.downcast_ref::<WriteError>() else {
         return ZkvError::Other(e);
@@ -2000,6 +2138,7 @@ fn map_write_error(e: anyhow::Error) -> ZkvError {
         WriteError::UnauthorizedData { .. }
         | WriteError::OutsideOwnSection { .. }
         | WriteError::OwnerOnly { .. } => ZkvError::Unauthorized(we.to_string()),
+        WriteError::BatchUnavailable(_) => ZkvError::BatchUnavailable(e.to_string()),
         WriteError::UnsupportedConfig { settings } => ZkvError::UnsupportedConfig {
             settings: settings.clone(),
         },

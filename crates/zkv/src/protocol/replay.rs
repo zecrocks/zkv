@@ -39,6 +39,10 @@ pub struct ReplayResult {
     /// `config:<setting>`. Survives revocation (tombstone) so a replayed
     /// `OWNERDEL`/`WRITERDEL` cannot re-fire after a re-grant.
     pub target_versions: BTreeMap<String, u64>,
+    /// Set when replay stopped at a batch whose file is not held locally.
+    /// Everything here then reads as of just before that anchor, and later
+    /// writes are not in it.
+    pub halted: Option<HaltedBatch>,
 }
 
 impl Default for ReplayResult {
@@ -53,6 +57,7 @@ impl Default for ReplayResult {
             config: ConfigState::default(),
             kv_versions: BTreeMap::new(),
             target_versions: BTreeMap::new(),
+            halted: None,
         }
     }
 }
@@ -135,6 +140,9 @@ pub struct HistoryEntry {
     /// alongside the memo, e.g. a faucet INIT); `None` for a plain zero-value
     /// zkv write. Filled by the history loader, like `fee`.
     pub output_value: Option<u64>,
+    /// The off-chain batch the write arrived in. `txid` and `output_index` are
+    /// then those of the batch's anchor. `None` for a write in a memo of its own.
+    pub batch: Option<BatchRef>,
 }
 
 impl HistoryEntry {
@@ -212,80 +220,60 @@ pub fn history_entry_from_memo(
         memo: Some(text.to_owned()),
         output_value: None,
         fee: None,
+        batch: None,
     })
 }
 
-/// Build a [`HistoryEntry`] from a live-tail memo while folding it into an
+/// Build the [`HistoryEntry`]s of a live-tail memo while folding it into an
 /// evolving [`ReplayResult`], so the per-entry signer is attributed and
 /// `verified` reflects real authorization in a multi-signer database.
 ///
-/// This shares the classifier (`classify_in_memory`) and the fold
-/// (`apply_in_memory`) with [`replay_with_seed`], so history attribution
+/// This shares its fold with [`replay_with_seed`], so history attribution
 /// cannot drift from what readers actually apply. The caller must invoke it
 /// over the live tail in **chain order** (oldest first), seeding `acc` from the
 /// snapshot, exactly as replay does; management ops in the
 /// tail mutate the registry here even though they emit no history entry.
 ///
-/// `paid` is the value of the output that carried the memo, in zatoshi.
-///
-/// Returns `None` for a non-zkv memo, and for management ops (OWNER*/WRITER*),
-/// which fold above but are not part of the key/value write log. SET, SETL,
-/// DEL, and INIT each produce an entry. `hist_status` is the display status;
-/// `write_status` is the same status mapped to [`WriteStatus`] for the fold
-/// (a *pending* management op must confer no registry change, matching replay).
-// Per-entry inputs (chain position / status) plus the mutable fold state; like
-// history_entry_from_memo the position args are one-shot, so bundling them just
-// relocates the noise to the call site.
-#[allow(clippy::too_many_arguments)]
-pub fn history_entry_folding(
-    receiver: &str,
-    root_hex: &str,
-    text: &str,
-    height: Option<u32>,
-    timestamp: Option<u32>,
-    txid: String,
-    output_index: u32,
-    paid: u64,
-    hist_status: HistoryStatus,
-    write_status: &WriteStatus,
+/// SET, SETL, DEL, and INIT each produce an entry, and a batch one per op in its
+/// file. Management ops fold without producing one: they are not part of the
+/// key/value write log. `hist_status` is the display status; `row.status` is the
+/// same status mapped to [`WriteStatus`] for the fold (a *pending* management op
+/// must confer no registry change, matching replay).
+pub(crate) fn history_entries_folding(
+    folder: &Folder<'_>,
+    row: &MemoRow<'_>,
+    hist_status: &HistoryStatus,
     acc: &mut ReplayResult,
-) -> Option<HistoryEntry> {
-    let c = classify_in_memory(
-        text,
-        paid,
-        write_status,
-        &ReplayView::of(receiver, root_hex, acc),
-    )?;
-    let signature = c.sig_hex.clone();
-    let signer = c.signer_hex.clone();
-    // Fold forward so subsequent rows authorize against the evolving registry /
-    // settings / key-existence / finalized latch / versions, including the ops
-    // that never emit an entry.
-    let outcome = apply_in_memory(&c, write_status, &txid, timestamp, root_hex, acc);
-    let op = c.op?;
-    if !matches!(op, Op::Init | Op::Set | Op::SetL | Op::Del) {
-        return None; // management op: folded above, not a write-log entry
-    }
-    // `verified` = signature valid AND signer authorized for this op here. A
-    // dropped row (bad signature OR unauthorized signer) is `false`.
-    let verified = matches!(outcome, RowOutcome::Applied | RowOutcome::Pending);
-    Some(HistoryEntry {
-        op,
-        key: c.key.unwrap_or_default(),
-        value: c.value,
-        height,
-        timestamp,
-        txid,
-        output_index,
-        signature,
-        seq: Some(c.seq),
-        signer,
-        verified: Some(verified),
-        status: hist_status,
-        memo: Some(text.to_owned()),
-        fee: None,
-        output_value: None,
-    })
+) -> Vec<HistoryEntry> {
+    let mut entries = Vec::new();
+    folder.fold(row, acc, |c, outcome, text, batch| {
+        let Some(op) =
+            c.op.filter(|op| matches!(op, Op::Init | Op::Set | Op::SetL | Op::Del))
+        else {
+            return;
+        };
+        entries.push(HistoryEntry {
+            op,
+            key: c.key.clone().unwrap_or_default(),
+            value: c.value.clone(),
+            height: row.at.height,
+            timestamp: row.block_time,
+            txid: row.at.txid.clone(),
+            output_index: row.at.output_index,
+            signature: c.sig_hex.clone(),
+            seq: Some(c.seq),
+            signer: c.signer_hex.clone(),
+            // Signature valid AND signer authorized for this op here. A dropped
+            // row (bad signature OR unauthorized signer) is `false`.
+            verified: Some(matches!(outcome, RowOutcome::Applied | RowOutcome::Pending)),
+            status: hist_status.clone(),
+            memo: Some(text.to_owned()),
+            fee: None,
+            output_value: None,
+            batch,
+        });
+    });
+    entries
 }
 
 /// Convenience: signed payload for an INIT memo. The signing key must be the
@@ -356,6 +344,10 @@ pub struct ReplayEntry {
     /// Value (zatoshi) of the output that carried the memo, which an open write
     /// is judged on. The tuple shims default to 0.
     pub paid: u64,
+    /// Mined height and output index: with `txid`, the memo's place in the
+    /// chain. The tuple shims leave them unset.
+    pub mined_height: Option<u32>,
+    pub output_index: u32,
 }
 
 impl From<(String, WriteStatus)> for ReplayEntry {
@@ -366,6 +358,8 @@ impl From<(String, WriteStatus)> for ReplayEntry {
             txid: String::new(),
             block_time: None,
             paid: 0,
+            mined_height: None,
+            output_index: 0,
         }
     }
 }
@@ -378,6 +372,8 @@ impl From<(String, WriteStatus, String)> for ReplayEntry {
             txid,
             block_time: None,
             paid: 0,
+            mined_height: None,
+            output_index: 0,
         }
     }
 }
@@ -390,6 +386,8 @@ impl From<(String, WriteStatus, String, Option<u32>)> for ReplayEntry {
             txid,
             block_time,
             paid: 0,
+            mined_height: None,
+            output_index: 0,
         }
     }
 }
@@ -475,12 +473,33 @@ where
 ///
 /// Pruning: keys with no confirmed value and no pending Set are dropped from
 /// the returned map (a pending Del on a nonexistent key is a no-op).
+///
+/// Off-chain batches need more than the memo stream, so this halts at the first
+/// one ([`ReplayResult::halted`]); see [`replay_with_batches`].
 pub fn replay_with_seed<I, T>(
     entries: I,
     seed: Option<ReplayResult>,
     receiver: &str,
     pk: &secp256k1::PublicKey,
     strict: bool,
+) -> anyhow::Result<ReplayResult>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<ReplayEntry>,
+{
+    replay_with_batches(entries, seed, receiver, pk, strict, BatchContext::NONE)
+}
+
+/// [`replay_with_seed`] for a database that uses off-chain batches: each
+/// confirmed `BATCH` replays the ops of its file at its own position, unless an
+/// owner voided it. Replay stops at a batch whose file `batches` does not have.
+pub fn replay_with_batches<I, T>(
+    entries: I,
+    seed: Option<ReplayResult>,
+    receiver: &str,
+    pk: &secp256k1::PublicKey,
+    strict: bool,
+    batches: BatchContext<'_>,
 ) -> anyhow::Result<ReplayResult>
 where
     I: IntoIterator<Item = T>,
@@ -495,7 +514,8 @@ where
     for ks in acc.state.values_mut() {
         ks.pending.clear();
     }
-    let root_hex = pubkey_bech32(pk);
+    acc.halted = None;
+    let folder = Folder::new(receiver, pk, batches);
 
     for entry in entries {
         let ReplayEntry {
@@ -504,38 +524,54 @@ where
             txid,
             block_time,
             paid,
+            mined_height,
+            output_index,
         } = entry.into();
-        let view = ReplayView::of(receiver, &root_hex, &acc);
-        let Some(c) = classify_in_memory(&text, paid, &status, &view) else {
-            // Not a zkv memo at all. Strict callers still treat this as a hard
-            // error (preserving prior behavior); otherwise it's foreign traffic.
-            if strict {
-                bail!("malformed zkv memo: {text:?}");
-            }
-            continue;
+        let row = MemoRow {
+            text: &text,
+            at: &MemoPosition {
+                height: mined_height,
+                txid,
+                output_index,
+            },
+            status: &status,
+            block_time,
+            paid,
         };
         // Strict mode bails on wire corruption (malformed / unrecoverable sig)
         // but never on authorization/lifecycle policy; those are silent drops.
-        if strict {
-            match c.outcome {
-                RowOutcome::Dropped(DropReason::MalformedMemo(_)) => {
-                    bail!("malformed zkv memo: {text:?}")
-                }
-                RowOutcome::Dropped(DropReason::UnsupportedVersion { version }) => {
-                    bail!("unsupported zkv protocol version {version}: {text:?}")
-                }
-                RowOutcome::Dropped(DropReason::BadSignature) => {
-                    bail!(
-                        "invalid zkv signature for key {:?}",
-                        c.key.as_deref().unwrap_or("")
-                    )
-                }
-                _ => {}
-            }
-        }
-        let outcome = apply_in_memory(&c, &status, &txid, block_time, &root_hex, &mut acc);
-        if let RowOutcome::Dropped(reason) = outcome {
+        // It is about the chain's own memos, not the ops inside a batch file.
+        let mut corrupt = None;
+        let is_zkv = folder.fold(&row, &mut acc, |c, outcome, _, batch| {
+            let RowOutcome::Dropped(reason) = outcome else {
+                return;
+            };
             tracing::debug!(%reason, "zkv replay dropped memo");
+            if !strict || batch.is_some() {
+                return;
+            }
+            corrupt = match reason {
+                DropReason::MalformedMemo(_) => Some(anyhow!("malformed zkv memo: {text:?}")),
+                DropReason::UnsupportedVersion { version } => Some(anyhow!(
+                    "unsupported zkv protocol version {version}: {text:?}"
+                )),
+                DropReason::BadSignature => Some(anyhow!(
+                    "invalid zkv signature for key {:?}",
+                    c.key.as_deref().unwrap_or("")
+                )),
+                _ => None,
+            };
+        });
+        if let Some(e) = corrupt {
+            return Err(e);
+        }
+        // Not a zkv memo at all. Strict callers still treat this as a hard
+        // error; otherwise it's foreign traffic.
+        if strict && !is_zkv {
+            bail!("malformed zkv memo: {text:?}");
+        }
+        if acc.halted.is_some() {
+            break;
         }
     }
     acc.state.retain(|_, ks| {
@@ -655,10 +691,17 @@ pub fn decide(
     // A confirmed FINALIZE seals the database: nothing more is ever applied,
     // including a second FINALIZE. This one-way latch is checked before any
     // per-op logic so the rule is uniform across every opcode.
-    if finalized {
+    //
+    // VOID is exempt. It acts at the anchor it names, which came before any
+    // FINALIZE that a reader halted there has yet to see. Its verdict here is
+    // only for display: the anchor looks it up ([`BatchVoid`]).
+    if finalized && op != Op::Void {
         return RowOutcome::Dropped(DropReason::Finalized);
     }
     match op {
+        Op::Void if !init.is_initialized() => RowOutcome::Dropped(DropReason::NotInitialized),
+        Op::Void if !auth.is_owner(signer_hex) => RowOutcome::Dropped(DropReason::NotOwner),
+        Op::Void => applied_or_pending,
         Op::Init => {
             // INIT is gated solely on its receiver-bound root signature: the
             // signer (recovered from the signature over this database's
@@ -688,6 +731,7 @@ pub fn decide(
         | Op::WriterAdd
         | Op::WriterDel
         | Op::Config
+        | Op::Batch
         | Op::Finalize
         | Op::Version => {
             if !init.is_initialized() {
@@ -695,6 +739,9 @@ pub fn decide(
             }
             if !auth.is_owner(signer_hex) {
                 return RowOutcome::Dropped(DropReason::NotOwner);
+            }
+            if op == Op::Batch && !config.offchain() {
+                return RowOutcome::Dropped(DropReason::OffchainOff);
             }
             applied_or_pending
         }
@@ -717,6 +764,157 @@ pub fn decide(
             }
         }
     }
+}
+
+/// One memo to fold, with everything replay needs to know about its output.
+pub(crate) struct MemoRow<'a> {
+    pub text: &'a str,
+    pub at: &'a MemoPosition,
+    pub status: &'a WriteStatus,
+    pub block_time: Option<u32>,
+    /// Value (zatoshi) of the output that carried the memo.
+    pub paid: u64,
+}
+
+/// Folds memos into a [`ReplayResult`], one at a time and in chain order: the
+/// step that replay, the audit and the history view share.
+pub(crate) struct Folder<'a> {
+    receiver: &'a str,
+    root_hex: String,
+    batches: BatchContext<'a>,
+}
+
+impl<'a> Folder<'a> {
+    pub(crate) fn new(
+        receiver: &'a str,
+        root: &secp256k1::PublicKey,
+        batches: BatchContext<'a>,
+    ) -> Self {
+        Folder {
+            receiver,
+            root_hex: pubkey_bech32(root),
+            batches,
+        }
+    }
+
+    /// Fold one memo, reporting it to `seen`, followed by each op in its file
+    /// if it anchors a batch. Returns whether it was a zkv memo at all.
+    ///
+    /// Does nothing once `acc` has halted: what comes after a batch that cannot
+    /// be read is unknown, however well formed it looks.
+    pub(crate) fn fold(
+        &self,
+        row: &MemoRow<'_>,
+        acc: &mut ReplayResult,
+        mut seen: impl FnMut(&Classified, RowOutcome, &str, Option<BatchRef>),
+    ) -> bool {
+        if acc.halted.is_some() {
+            return true;
+        }
+        let Some(c) = self.classify(row.text, row.paid, row.status, acc) else {
+            return false;
+        };
+        let anchor = match (c.op, c.outcome) {
+            (Some(Op::Batch), RowOutcome::Applied | RowOutcome::Pending) => BatchAnchor::parse(
+                c.key.as_deref().unwrap_or(""),
+                c.value.as_deref().unwrap_or(""),
+            ),
+            _ => None,
+        };
+        let verdict = anchor.as_ref().map(|anchor| {
+            let mut voids = self.batches.voids_of(row.at, &acc.auth);
+            if voids.any(|v| v.confirmed) {
+                BatchVerdict::Voided
+            } else {
+                self.batches.open(anchor)
+            }
+        });
+        // Only a confirmed anchor halts: an unconfirmed one changes nothing yet.
+        if let (Some(anchor), Some(BatchVerdict::Missing), RowOutcome::Applied) =
+            (&anchor, &verdict, c.outcome)
+        {
+            acc.halted = Some(HaltedBatch {
+                anchor: anchor.clone(),
+                at: row.at.clone(),
+            });
+            let waiting = RowOutcome::Dropped(DropReason::BatchFileMissing);
+            seen(&c, waiting, row.text, None);
+            return true;
+        }
+        let applied = self.apply(&c, row, acc);
+        let (outcome, ops) = match verdict {
+            Some(BatchVerdict::Replay(ops)) => (applied, ops),
+            Some(BatchVerdict::Voided) => (RowOutcome::Dropped(DropReason::Voided), vec![]),
+            Some(BatchVerdict::Invalid) => {
+                (RowOutcome::Dropped(DropReason::InvalidBatchFile), vec![])
+            }
+            Some(BatchVerdict::Missing) | None => (applied, vec![]),
+        };
+        seen(&c, outcome, row.text, None);
+        for (i, text) in ops.iter().enumerate() {
+            // The ops have no output of their own to pay with. An owner vouched
+            // for them by anchoring the file, which stands in for the payment.
+            let Some(c) = self.classify(text, u64::MAX, row.status, acc) else {
+                continue;
+            };
+            let outcome = self.apply(&c, row, acc);
+            let batch = anchor.as_ref().map(|a| BatchRef {
+                sha256: a.sha256.clone(),
+                index: i as u32 + 1,
+            });
+            seen(&c, outcome, text, batch);
+        }
+        true
+    }
+
+    fn classify(
+        &self,
+        text: &str,
+        paid: u64,
+        status: &WriteStatus,
+        acc: &ReplayResult,
+    ) -> Option<Classified> {
+        let view = ReplayView::of(self.receiver, &self.root_hex, acc);
+        classify_in_memory(text, paid, status, &view)
+    }
+
+    fn apply(&self, c: &Classified, row: &MemoRow<'_>, acc: &mut ReplayResult) -> RowOutcome {
+        apply_in_memory(
+            c,
+            row.status,
+            &row.at.txid,
+            row.block_time,
+            &self.root_hex,
+            acc,
+        )
+    }
+}
+
+/// Judge the ops of a batch file as if it were anchored at the head of `state`,
+/// in file order: what a writer checks before anchoring it. Returns each op's
+/// key and outcome.
+pub fn preview_batch(
+    ops: &[String],
+    receiver: &str,
+    root: &secp256k1::PublicKey,
+    state: &ReplayResult,
+) -> Vec<(String, RowOutcome)> {
+    let folder = Folder::new(receiver, root, BatchContext::NONE);
+    let mut acc = state.clone();
+    ops.iter()
+        .filter_map(|text| {
+            let row = MemoRow {
+                text,
+                at: &MemoPosition::default(),
+                status: &WriteStatus::Confirmed,
+                block_time: None,
+                paid: u64::MAX,
+            };
+            let c = folder.classify(text, row.paid, row.status, &acc)?;
+            let outcome = folder.apply(&c, &row, &mut acc);
+            Some((c.key.unwrap_or_default(), outcome))
+        })
+        .collect()
 }
 
 /// Parse, recover the signer, and [`decide`] for one entry against an in-memory
@@ -1023,7 +1221,7 @@ fn bump_hw(map: &mut BTreeMap<String, u64>, key: String, seq: u64) {
 /// A management op reported `Applied` by [`decide`] may refine to `Dropped`
 /// here if the registry mutation was a policy no-op (e.g. last-owner
 /// protection; the state is unchanged either way). Shared by
-/// [`replay_with_seed`], [`replay_audit`] and [`history_entry_folding`].
+/// [`replay_with_seed`], [`replay_audit`] and [`history_entries_folding`].
 fn apply_in_memory(
     c: &Classified,
     status: &WriteStatus,
@@ -1041,6 +1239,7 @@ fn apply_in_memory(
         config,
         kv_versions,
         target_versions,
+        halted: _,
     } = acc;
     match c.outcome {
         RowOutcome::Dropped(reason) => RowOutcome::Dropped(reason),
@@ -1077,6 +1276,14 @@ fn apply_in_memory(
                     bump_hw(target_versions, management_counter(op, setting), c.seq);
                     RowOutcome::Applied
                 }
+                // The counter advances whatever comes of the batch, so that a
+                // voided one stays voided. Its ops are folded separately.
+                Op::Batch => {
+                    let file = c.key.as_deref().unwrap_or("");
+                    bump_hw(target_versions, management_counter(op, file), c.seq);
+                    RowOutcome::Applied
+                }
+                Op::Void => RowOutcome::Applied,
                 Op::Version => {
                     match version.apply_version(c.key.as_deref().unwrap_or(""), c.value.as_deref())
                     {
@@ -1149,13 +1356,18 @@ fn apply_in_memory(
                     // writer's back-to-back management ops to the same target each
                     // sign the next sequence and all verify in the live tail rather
                     // than the second colliding on a stale sequence.
-                    Op::OwnerAdd | Op::OwnerDel | Op::WriterAdd | Op::WriterDel | Op::Config => {
+                    Op::OwnerAdd
+                    | Op::OwnerDel
+                    | Op::WriterAdd
+                    | Op::WriterDel
+                    | Op::Config
+                    | Op::Batch => {
                         let key = c.key.as_deref().unwrap_or("");
                         bump_hw(target_versions, management_counter(op, key), c.seq);
                     }
-                    // FINALIZE and VERSION are not version-CAS'd and confer no
+                    // FINALIZE, VERSION and VOID are not version-CAS'd and confer no
                     // registry or finalized-flag change until confirmed; no-ops.
-                    Op::Finalize | Op::Version => {}
+                    Op::Finalize | Op::Version | Op::Void => {}
                 }
             }
             RowOutcome::Pending
@@ -1176,6 +1388,7 @@ pub struct AuditEntry {
     pub status: WriteStatus,
     /// Value (zatoshi) of the output that carried the memo.
     pub paid: u64,
+    pub output_index: u32,
 }
 
 /// One classified row in a replay history: what the memo was and what happened
@@ -1201,6 +1414,8 @@ pub struct AuditRow {
     /// decision, not a signature failure.
     pub signer: Option<String>,
     pub outcome: RowOutcome,
+    /// The off-chain batch the memo came from, if it was not on chain itself.
+    pub batch: Option<BatchRef>,
 }
 
 /// Result of [`replay_audit`]: every recognized memo in chain order with its
@@ -1215,6 +1430,8 @@ pub struct AuditResult {
     pub auth: AuthRegistry,
     pub version: VersionState,
     pub config: ConfigState,
+    /// See [`ReplayResult::halted`]. The memos after it are not in `rows`.
+    pub halted: Option<HaltedBatch>,
 }
 
 /// Replay a memo stream from scratch (no seed), recording a [`AuditRow`] per
@@ -1228,8 +1445,19 @@ pub fn replay_audit(
     receiver: &str,
     pk: &secp256k1::PublicKey,
 ) -> AuditResult {
+    replay_audit_with_batches(entries, receiver, pk, BatchContext::NONE)
+}
+
+/// [`replay_audit`] for a database that uses off-chain batches: each op in a
+/// batch's file gets a row after its anchor's (see [`replay_with_batches`]).
+pub fn replay_audit_with_batches(
+    entries: impl IntoIterator<Item = AuditEntry>,
+    receiver: &str,
+    pk: &secp256k1::PublicKey,
+    batches: BatchContext<'_>,
+) -> AuditResult {
     let mut acc = ReplayResult::default();
-    let root_hex = pubkey_bech32(pk);
+    let folder = Folder::new(receiver, pk, batches);
     let mut rows = Vec::new();
     for entry in entries {
         let AuditEntry {
@@ -1239,28 +1467,36 @@ pub fn replay_audit(
             text,
             status,
             paid,
+            output_index,
         } = entry;
-        let view = ReplayView::of(receiver, &root_hex, &acc);
-        let Some(c) = classify_in_memory(&text, paid, &status, &view) else {
-            continue; // not a zkv memo; not a row
+        let row = MemoRow {
+            text: &text,
+            at: &MemoPosition {
+                height: mined_height,
+                txid,
+                output_index,
+            },
+            status: &status,
+            block_time: None,
+            paid,
         };
-        let signer = c.signer_hex.clone();
-        // The drop reason for a defeated replay / lost CAS is decided in
-        // `classify_in_memory` (it compares the wire `seq` against the entity's
-        // current version and yields `StaleVersion`), so the audit reason is
-        // already precise here; no post-hoc signature bookkeeping needed.
-        let outcome = apply_in_memory(&c, &status, &txid, None, &root_hex, &mut acc);
-        rows.push(AuditRow {
-            mined_height,
-            timestamp,
-            txid,
-            op: c.op,
-            key: c.key,
-            value: c.value,
-            raw: text,
-            signer,
-            outcome,
+        folder.fold(&row, &mut acc, |c, outcome, raw, batch| {
+            rows.push(AuditRow {
+                mined_height,
+                timestamp,
+                txid: row.at.txid.clone(),
+                op: c.op,
+                key: c.key.clone(),
+                value: c.value.clone(),
+                raw: raw.to_owned(),
+                signer: c.signer_hex.clone(),
+                outcome,
+                batch,
+            });
         });
+        if acc.halted.is_some() {
+            break;
+        }
     }
     AuditResult {
         rows,
@@ -1269,6 +1505,7 @@ pub fn replay_audit(
         auth: acc.auth,
         version: acc.version,
         config: acc.config,
+        halted: acc.halted,
     }
 }
 
@@ -1392,7 +1629,14 @@ pub fn revoked_roles(audit: &AuditResult) -> Vec<RevokedRole> {
             }
             // Data ops, CONFIG, FINALIZE, and VERSION never grant or revoke a
             // role.
-            Op::Set | Op::SetL | Op::Del | Op::Config | Op::Finalize | Op::Version => {}
+            Op::Set
+            | Op::SetL
+            | Op::Del
+            | Op::Config
+            | Op::Batch
+            | Op::Void
+            | Op::Finalize
+            | Op::Version => {}
         }
     }
     let mut out: Vec<RevokedRole> = tombstones.into_values().collect();
@@ -1512,10 +1756,16 @@ pub fn granted_roles(audit: &AuditResult) -> Vec<GrantedRole> {
                     held.remove(target);
                 }
             }
-            // VERSION announces a protocol epoch, CONFIG changes a setting and
-            // FINALIZE seals the database; none grants authority, so they contribute nothing to
-            // the granted-roles projection.
-            Op::Set | Op::SetL | Op::Del | Op::Version | Op::Config | Op::Finalize => {}
+            // None of these grants authority, so they contribute nothing to the
+            // granted-roles projection. (A batch holds only data ops.)
+            Op::Set
+            | Op::SetL
+            | Op::Del
+            | Op::Version
+            | Op::Config
+            | Op::Batch
+            | Op::Void
+            | Op::Finalize => {}
         }
     }
     let mut out: Vec<GrantedRole> = held.into_values().collect();

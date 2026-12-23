@@ -21,9 +21,10 @@ use crate::{
         pending::{self, PendingEntry},
         protocol::{
             bind_comment, build_init_memo, build_memo_with_comment, management_counter,
-            own_section, parse_pubkey, pubkey_bech32, sign_command, signed_init_payload,
-            signed_payload, signing_domain, ConfigState, DataWrite, DropReason, InitState, Op,
-            PendingOp, ReplayResult, Setting, VersionState, CONFIG_OFF,
+            own_section, parse_pubkey, parse_text_memo, parse_void, pubkey_bech32, sign_command,
+            signed_init_payload, signed_payload, signing_domain, BatchAnchor, ConfigState,
+            DataWrite, DropReason, InitState, Op, PendingOp, ReplayResult, Setting, VersionState,
+            CONFIG_OFF,
         },
         state::{load_state_for, INIT_CONFIRMATIONS},
     },
@@ -55,6 +56,9 @@ pub enum WriteError {
     OwnerOnly { op: String },
     /// No `INIT` memo has been broadcast yet.
     NotInitialized { db: String },
+    /// Replay stopped at an off-chain batch whose file is not here, so nothing
+    /// signed now could carry the right sequence. Holds the reason.
+    BatchUnavailable(String),
     /// `INIT` is broadcast but hasn't reached the write-confirmation threshold.
     Initializing {
         db: String,
@@ -97,6 +101,11 @@ impl std::fmt::Display for WriteError {
             WriteError::OwnerOnly { op } => write!(
                 f,
                 "only an owner can run {op}; the signing key is not an owner",
+            ),
+            WriteError::BatchUnavailable(reason) => write!(
+                f,
+                "{reason}; until it is fetched, or an owner voids it with `zkv admin batch void`, \
+                 this database cannot be written to",
             ),
             WriteError::NotInitialized { db } => write!(
                 f,
@@ -152,16 +161,34 @@ impl std::error::Error for WriteError {}
 /// succeeded; we'd just lose the "# mempool:" annotation in subsequent reads
 /// until either `zkv get --confirmations=0` runs or the tx mines.
 fn record_pending(db_name: &str, txid: &str, op: Op, key: &str, value: Option<&str>, memo: &str) {
-    let entry = PendingEntry {
+    let entry = pending_entry(txid, op, key, value, memo);
+    if let Err(e) = pending::append(db_name, entry) {
+        tracing::warn!("recording pending tx {txid}: {e:#}");
+    }
+}
+
+fn pending_entry(txid: &str, op: Op, key: &str, value: Option<&str>, memo: &str) -> PendingEntry {
+    PendingEntry {
         txid: txid.to_owned(),
         op: op.as_str().to_owned(),
         key: key.to_owned(),
         value: value.map(str::to_owned),
         memo: Some(memo.to_owned()),
         broadcast_at_unix: pending::now_unix(),
-    };
-    if let Err(e) = pending::append(db_name, entry) {
-        tracing::warn!("recording pending tx {txid}: {e:#}");
+    }
+}
+
+/// Record the ops of a batch just anchored in `txid`, so that until the anchor
+/// is mined they show as in flight and later writes to the same keys take the
+/// sequences after theirs.
+pub fn record_pending_batch(db_name: &str, txid: &str, memos: &[&str]) {
+    let entries = memos
+        .iter()
+        .filter_map(|memo| Some((memo, parse_text_memo(memo)?)))
+        .map(|(memo, cmd)| pending_entry(txid, cmd.op, &cmd.key, cmd.value.as_deref(), memo))
+        .collect();
+    if let Err(e) = pending::append_all(db_name, entries) {
+        tracing::warn!("recording pending batch {txid}: {e:#}");
     }
 }
 
@@ -247,37 +274,43 @@ fn prepare_common(db_name: &str, signer: Option<&str>) -> anyhow::Result<Prep> {
 /// self-conflict (each lands on a fresh version rather than all colliding on
 /// `confirmed_version`).
 ///
-/// Sources, deduped by txid (mirroring `db::merge_pending`): the wallet's
+/// A transaction can hold several writes to one key (a batch), and each counts.
+///
+/// Sources, matched up by txid (mirroring `db::merge_pending`): the wallet's
 /// mempool view (`result.state[key].pending`, data ops only; management ops
 /// aren't projected into key-state) ∪ `pending.toml` rows for this key whose op
 /// matches. Trade-off: an in-flight op that never confirms keeps inflating the
 /// count until it ages out of `pending.toml` (~1h), stalling later same-key
 /// writes; that is the documented optimistic-concurrency wart.
 fn inflight_count(db_name: &str, result: &ReplayResult, key: &str, ops: &[&str]) -> u64 {
-    let mut txids: HashSet<String> = HashSet::new();
-    if let Some(ks) = result.state.get(key) {
-        for p in &ks.pending {
-            let txid = match p {
-                PendingOp::Set { txid, .. } | PendingOp::Del { txid, .. } => txid,
-            };
-            if !txid.is_empty() {
-                txids.insert(txid.clone());
-            }
-        }
+    // Per transaction, how many of its writes each source saw. They are the same
+    // writes, so the larger count is the right one.
+    let mut by_txid: HashMap<&str, (u64, u64)> = HashMap::new();
+    let seen = result.state.get(key).map_or(&[][..], |ks| &ks.pending);
+    for txid in seen.iter().map(PendingOp::txid).filter(|t| !t.is_empty()) {
+        by_txid.entry(txid).or_default().0 += 1;
     }
-    for e in pending::load(db_name).unwrap_or_default() {
+    let local = pending::load(db_name).unwrap_or_default();
+    for e in &local {
         if e.key == key && ops.contains(&e.op.as_str()) && !e.txid.is_empty() {
-            txids.insert(e.txid);
+            by_txid.entry(&e.txid).or_default().1 += 1;
         }
     }
-    txids.len() as u64
+    by_txid.values().map(|(a, b)| a.max(b)).sum()
 }
 
 /// Data ops that share the per-key replay-protection version.
 const DATA_OPS: &[&str] = &["SET", "SETL", "DEL"];
 /// Management ops that share the per-target (or, for `CONFIG`, per-setting)
 /// replay-protection version.
-const MGMT_OPS: &[&str] = &["OWNERADD", "OWNERDEL", "WRITERADD", "WRITERDEL", "CONFIG"];
+const MGMT_OPS: &[&str] = &[
+    "OWNERADD",
+    "OWNERDEL",
+    "WRITERADD",
+    "WRITERDEL",
+    "CONFIG",
+    "BATCH",
+];
 
 /// The authorization pre-check: refuse to broadcast a data write that readers
 /// would drop, and return what the write has to pay (zatoshi) for them to
@@ -351,6 +384,7 @@ pub fn prepare(
     let result = load_state_for(db_name, INIT_CONFIRMATIONS, false, &[key])?;
     ensure_initialized(db_name, &result.init)?;
     ensure_not_finalized(db_name, result.finalized)?;
+    ensure_not_halted(&result)?;
     ensure_client_supported(&result.version)?;
     ensure_config_supported(&result.config)?;
 
@@ -479,17 +513,23 @@ pub struct PreparedBatch {
     pub request: TransactionRequest,
 }
 
-/// Sign + build N SET/DEL memos + assemble ONE `TransactionRequest` (a
-/// "sendmany"). Amortizes the expensive setup: one `load_state`, one seed
-/// decrypt, and one `inflight_count` per distinct key. Same init/finalized/
-/// version-write gates as [`prepare`], checked once for the whole batch. Bails
-/// on an empty batch or if this signing key lacks authority for any op. Does NOT
-/// broadcast.
-pub fn prepare_batch(
+/// One signed data write of several, before it is given a home: an output of its
+/// own in one transaction, or a place in an off-chain batch file.
+pub struct SignedWrite {
+    pub op: Op,
+    pub key: String,
+    pub value: Option<String>,
+    pub memo_text: String,
+    /// What its output has to pay, if it gets one (see [`PreparedWrite::pay_zat`]).
+    pub pay_zat: u64,
+}
+
+/// Check and sign several data writes that will be replayed in this order.
+fn sign_writes(
     db_name: &str,
     signer: Option<&str>,
     ops: &[BatchItem<'_>],
-) -> anyhow::Result<PreparedBatch> {
+) -> anyhow::Result<(Prep, Vec<SignedWrite>)> {
     if ops.is_empty() {
         anyhow::bail!("empty batch: nothing to write");
     }
@@ -498,6 +538,7 @@ pub fn prepare_batch(
     let result = load_state_for(db_name, INIT_CONFIRMATIONS, false, &keys)?;
     ensure_initialized(db_name, &result.init)?;
     ensure_not_finalized(db_name, result.finalized)?;
+    ensure_not_halted(&result)?;
     ensure_client_supported(&result.version)?;
     ensure_config_supported(&result.config)?;
 
@@ -531,9 +572,7 @@ pub fn prepare_batch(
 
     let plan = sequence_versions(ops, base, &confirmed_exists);
 
-    let mut payments = Vec::with_capacity(plan.len());
-    let mut memo_texts = Vec::with_capacity(plan.len());
-    let mut plan_ops = Vec::with_capacity(plan.len());
+    let mut writes = Vec::with_capacity(plan.len());
     for item in plan {
         // Authorization pre-check per op, judged against existence as of this op
         // (so a create earlier in the batch makes a later write an update).
@@ -564,13 +603,51 @@ pub fn prepare_batch(
             Memo::Text(t) => t.to_string(),
             _ => unreachable!("we just built a text memo"),
         };
-        payments.push(build_payment(&prep.recipient_ua, &memo_text, pay_zat)?);
-        memo_texts.push(memo_text);
-        plan_ops.push((item.op, item.key, item.value));
+        writes.push(SignedWrite {
+            op: item.op,
+            key: item.key,
+            value: item.value,
+            memo_text,
+            pay_zat,
+        });
     }
     // Wipe the signing key once every op in the batch is signed (best-effort;
     // secp256k1 has no zeroize-on-drop).
     prep.sk.non_secure_erase();
+    Ok((prep, writes))
+}
+
+/// Sign data writes for an off-chain batch file, without spending anything.
+/// Whoever anchors the file vouches for it, so none of them owes a payment.
+pub fn sign_batch_ops(
+    db_name: &str,
+    signer: Option<&str>,
+    ops: &[BatchItem<'_>],
+) -> anyhow::Result<Vec<String>> {
+    let (_, writes) = sign_writes(db_name, signer, ops)?;
+    Ok(writes.into_iter().map(|w| w.memo_text).collect())
+}
+
+/// Sign + build N SET/DEL memos + assemble ONE `TransactionRequest` (a
+/// "sendmany"). Amortizes the expensive setup: one `load_state`, one seed
+/// decrypt, and one `inflight_count` per distinct key. Same init/finalized/
+/// version-write gates as [`prepare`], checked once for the whole batch. Bails
+/// on an empty batch or if this signing key lacks authority for any op. Does NOT
+/// broadcast.
+pub fn prepare_batch(
+    db_name: &str,
+    signer: Option<&str>,
+    ops: &[BatchItem<'_>],
+) -> anyhow::Result<PreparedBatch> {
+    let (prep, writes) = sign_writes(db_name, signer, ops)?;
+    let mut payments = Vec::with_capacity(writes.len());
+    let mut memo_texts = Vec::with_capacity(writes.len());
+    let mut plan_ops = Vec::with_capacity(writes.len());
+    for w in writes {
+        payments.push(build_payment(&prep.recipient_ua, &w.memo_text, w.pay_zat)?);
+        memo_texts.push(w.memo_text);
+        plan_ops.push((w.op, w.key, w.value));
+    }
 
     let request = TransactionRequest::new(payments).map_err(|e| anyhow!("bad tx request: {e}"))?;
     Ok(PreparedBatch {
@@ -604,10 +681,11 @@ pub fn prepare_management(
     // canonical string (`pubkey_bech32`), so we pin it here and use it for
     // everything downstream. Normalizing also means we never broadcast a memo
     // that replay would silently drop as an unparseable target. FINALIZE carries
-    // no target and CONFIG names a setting, so there's nothing to parse there.
+    // no target, and CONFIG, BATCH and VOID name something else, so there's
+    // nothing to parse there.
     let target_str = match op {
         Op::Finalize => String::new(),
-        Op::Config => target.to_owned(),
+        Op::Config | Op::Batch | Op::Void => target.to_owned(),
         _ => {
             let target_pk = parse_pubkey(target).ok_or_else(|| {
                 anyhow!(
@@ -621,7 +699,12 @@ pub fn prepare_management(
     let counter = management_counter(op, &target_str);
     let result = load_state_for(db_name, INIT_CONFIRMATIONS, false, &[&counter])?;
     ensure_initialized(db_name, &result.init)?;
-    ensure_not_finalized(db_name, result.finalized)?;
+    // A VOID is how an owner gets past a batch nobody can fetch, and it acts at
+    // the batch's anchor, so neither the halt nor a later FINALIZE rules it out.
+    if op != Op::Void {
+        ensure_not_finalized(db_name, result.finalized)?;
+        ensure_not_halted(&result)?;
+    }
     ensure_client_supported(&result.version)?;
     // CONFIG itself stays possible under a setting this build does not know:
     // turning that setting off is how an owner recovers.
@@ -641,6 +724,22 @@ pub fn prepare_management(
     let value = match op {
         Op::WriterAdd => Some(arg.ok_or_else(|| anyhow!("WRITERADD requires a scope"))?),
         Op::Config => Some(arg.ok_or_else(|| anyhow!("CONFIG requires a value"))?),
+        Op::Batch => {
+            let anchor = arg.filter(|v| BatchAnchor::parse(&target_str, v).is_some());
+            if !result.config.offchain() {
+                anyhow::bail!(
+                    "this database does not take off-chain batches; an owner turns them on with \
+                     `zkv admin config offchain on`"
+                );
+            }
+            Some(anchor.ok_or_else(|| anyhow!("not a valid batch anchor"))?)
+        }
+        Op::Void => {
+            let index = arg.filter(|v| parse_void(&target_str, v).is_some());
+            Some(index.ok_or_else(|| {
+                anyhow!("VOID takes the anchor's transaction id and its output index")
+            })?)
+        }
         _ => None,
     };
 
@@ -705,6 +804,13 @@ fn ensure_not_finalized(db_name: &str, finalized: bool) -> anyhow::Result<()> {
 /// misinterpret. The facade downcasts the typed
 /// [`WriteError::ClientUpgradeRequired`] and surfaces it as
 /// `db::ZkvError::ClientUpgradeRequired`.
+fn ensure_not_halted(result: &ReplayResult) -> anyhow::Result<()> {
+    match &result.halted {
+        Some(halted) => Err(WriteError::BatchUnavailable(halted.to_string()).into()),
+        None => Ok(()),
+    }
+}
+
 fn ensure_client_supported(version: &VersionState) -> anyhow::Result<()> {
     if version.blocks_write() {
         return Err(WriteError::ClientUpgradeRequired {
@@ -834,7 +940,7 @@ pub async fn write_and_broadcast(
         // without this its pending file is pruned only by the staleness cutoff
         // an hour later, and until then every version this picks treats
         // long-confirmed writes as still in flight.
-        crate::internal::sync::prune_pending(db_name);
+        crate::internal::sync::after_sync(db_name, engine.connection()).await;
     }
 
     let prepared = prepare(db_name, signer, op, key, value, comment)?;
@@ -875,7 +981,7 @@ pub async fn write_many_and_broadcast(
         // without this its pending file is pruned only by the staleness cutoff
         // an hour later, and until then every version this picks treats
         // long-confirmed writes as still in flight.
-        crate::internal::sync::prune_pending(db_name);
+        crate::internal::sync::after_sync(db_name, engine.connection()).await;
     }
 
     let prepared = prepare_batch(db_name, signer, ops)?;
@@ -926,7 +1032,7 @@ pub async fn manage_and_broadcast(
         // without this its pending file is pruned only by the staleness cutoff
         // an hour later, and until then every version this picks treats
         // long-confirmed writes as still in flight.
-        crate::internal::sync::prune_pending(db_name);
+        crate::internal::sync::after_sync(db_name, engine.connection()).await;
     }
 
     let prepared = prepare_management(db_name, signer, op, target, scope, comment)?;
@@ -1253,10 +1359,10 @@ mod tests {
         assert!(validate_setting(&current, "open_namespaces", None).is_err());
 
         // A setting from a newer build can be turned off, only when it is on.
-        assert!(check(&current, "offchain", "off").is_err());
-        current.apply("offchain", "on");
-        assert!(check(&current, "offchain", "off").is_ok());
-        assert!(check(&current, "offchain", "on").is_err());
+        assert!(check(&current, "not_invented_yet", "off").is_err());
+        current.apply("not_invented_yet", "on");
+        assert!(check(&current, "not_invented_yet", "off").is_ok());
+        assert!(check(&current, "not_invented_yet", "on").is_err());
         assert!(ensure_config_supported(&current).is_err());
     }
 

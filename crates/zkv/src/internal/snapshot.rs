@@ -25,8 +25,9 @@ use zcash_primitives::transaction::TxId;
 
 use crate::internal::protocol::{
     decide, management_counter, next_hw, parse_text_memo, payload_for, pubkey_bech32,
-    recover_signer, seq_ok, AuthRegistry, BlockSet, ConfigState, Gate, InitState, KeyState, Op,
-    ReplayResult, RowOutcome, Scope, VersionState, WriteStatus, GENESIS_DB_VERSION,
+    recover_signer, seq_ok, AuthRegistry, BatchAnchor, BatchContext, BatchRef, BatchVerdict,
+    BatchVoid, BlockSet, ConfigState, Gate, InitState, KeyState, MemoPosition, Op, ReplayResult,
+    RowOutcome, Scope, VersionState, WriteStatus, GENESIS_DB_VERSION,
 };
 
 /// Convert a raw little-endian txid blob into conventional display-order
@@ -87,11 +88,14 @@ pub const SAFE_DEPTH: u32 = 100;
 /// build that predates `CONFIG` dropped those memos as an unknown opcode, and
 /// with them every write that relied on `open_namespaces`.
 ///
+/// v15 adds off-chain batches: the `batch` table, and `batch` / `batch_index` on
+/// `kv_history`, whose rows now include the ops of a batch file.
+///
 /// **Every new setting, and every new value of an old one, has to bump this
 /// again**, layout change or not: a build that does not know the setting still
 /// promotes the rows after it under rules that may be wrong, and it is this
 /// version that makes the newer build discard them.
-const SCHEMA_VERSION: u32 = 14;
+const SCHEMA_VERSION: u32 = 15;
 
 const META_INIT_STATE: &str = "init_state";
 const META_WATERMARK_HEIGHT: &str = "watermark_height";
@@ -191,10 +195,23 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
             signer TEXT NOT NULL,
             seq INTEGER NOT NULL DEFAULT 0,
             comment TEXT,
-            PRIMARY KEY (mined_height, txid, output_index)
+            -- The off-chain batch the write came from and its place in the file
+            -- (from 1), or NULL and 0 for a write in a memo of its own.
+            batch TEXT,
+            batch_index INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (mined_height, txid, output_index, batch_index)
         );
         CREATE INDEX IF NOT EXISTS kv_history_by_key
-            ON kv_history (key, mined_height, txid, output_index);
+            ON kv_history (key, mined_height, txid, output_index, batch_index);
+        -- Every off-chain batch replayed into this snapshot, with the owners as
+        -- of its anchor (comma-joined): what a later VOID of it is judged by.
+        CREATE TABLE IF NOT EXISTS batch (
+            txid TEXT NOT NULL,
+            output_index INTEGER NOT NULL,
+            mined_height INTEGER NOT NULL,
+            owners TEXT NOT NULL,
+            PRIMARY KEY (txid, output_index)
+        );
         -- Owner/writer registry projection. `pubkey_bech32` is a signer's
         -- canonical `zkvid1…` Bech32m identity. `role` is 'owner' for owners,
         -- or the canonical comma-joined capability scope for writers (e.g.
@@ -237,7 +254,8 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
 /// catastrophic corruption; see [`super::state::load_state`]).
 pub fn wipe(conn: &mut Connection) -> Result<()> {
     conn.execute_batch(
-        "DROP TABLE IF EXISTS target_version;
+        "DROP TABLE IF EXISTS batch;
+         DROP TABLE IF EXISTS target_version;
          DROP TABLE IF EXISTS kv_version;
          DROP TABLE IF EXISTS auth;
          DROP TABLE IF EXISTS config;
@@ -338,6 +356,7 @@ pub fn load_seed(conn: &Connection, keys: SeedKeys<'_>) -> Result<ReplayResult> 
         config: globals.config,
         kv_versions,
         target_versions,
+        halted: None,
     })
 }
 
@@ -521,6 +540,8 @@ pub struct HistRow {
     /// The signed first-line comment (`#…`) this write carried, if any, so the
     /// raw memo round-trips byte-for-byte. `None` when the memo had no comment.
     pub comment: Option<String>,
+    /// The off-chain batch this write came from, if any.
+    pub batch: Option<BatchRef>,
 }
 
 /// Escape `%`, `_`, and `\` so a user filter is matched literally under a
@@ -556,7 +577,7 @@ fn history_where(filter: Option<&str>, ops: Option<&[String]>) -> (String, Vec<V
 }
 
 /// Read a page of confirmed history rows from `kv_history`. Ordered newest-first
-/// (`mined_height DESC, txid DESC, output_index DESC`, index-backed) unless
+/// (`mined_height DESC, txid DESC, output_index DESC, batch_index DESC`, index-backed) unless
 /// `ascending`, which flips it to oldest-first. `filter` restricts to keys
 /// containing it (substring `LIKE`); `ops`, when set, restricts to those wire
 /// opcodes. `limit = None` returns all matching rows; `offset` skips the leading
@@ -570,7 +591,7 @@ pub fn history_page(
     offset: u32,
 ) -> Result<Vec<HistRow>> {
     const COLS: &str =
-        "mined_height, txid, output_index, key, op, value, signature, block_time, signer, seq, comment";
+        "mined_height, txid, output_index, key, op, value, signature, block_time, signer, seq, comment, batch, batch_index";
     let map = |row: &rusqlite::Row<'_>| -> rusqlite::Result<HistRow> {
         Ok(HistRow {
             mined_height: row.get::<_, i64>(0)? as u32,
@@ -586,12 +607,21 @@ pub fn history_page(
             signer: row.get(8)?,
             seq: row.get::<_, i64>(9)?.max(0) as u64,
             comment: row.get(10)?,
+            batch: row
+                .get::<_, Option<String>>(11)?
+                .map(|sha256| -> rusqlite::Result<BatchRef> {
+                    Ok(BatchRef {
+                        sha256,
+                        index: row.get(12)?,
+                    })
+                })
+                .transpose()?,
         })
     };
     let order = if ascending {
-        "ORDER BY mined_height ASC, txid ASC, output_index ASC"
+        "ORDER BY mined_height ASC, txid ASC, output_index ASC, batch_index ASC"
     } else {
-        "ORDER BY mined_height DESC, txid DESC, output_index DESC"
+        "ORDER BY mined_height DESC, txid DESC, output_index DESC, batch_index DESC"
     };
     // SQLite treats LIMIT -1 as "no limit"; OFFSET still applies.
     let lim: i64 = limit.map(|l| l as i64).unwrap_or(-1);
@@ -692,14 +722,20 @@ pub fn history_locate(conn: &Connection, filter: Option<&str>, txid: &[u8]) -> R
 /// `pk` is the root (UFVK-derived) signer that may broadcast INIT. Malformed
 /// memos, unrecoverable signatures, and unauthorized writes are silently
 /// dropped; only honored entries reach `kv` / `kv_history` / `auth`.
+///
+/// Returns how many of `rows` the snapshot now covers. That is all of them,
+/// except that promotion stops at an off-chain batch it cannot settle yet: one
+/// whose file is not here, or one with a `VOID` that a reorg could still undo.
+/// The caller replays the rest in memory.
 pub fn promote(
     conn: &mut Connection,
     rows: &[PromoteRow],
     receiver: &str,
     pk: &secp256k1::PublicKey,
-) -> Result<()> {
+    batches: BatchContext<'_>,
+) -> Result<usize> {
     if rows.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let tx = conn.transaction()?;
     // The database-wide projections (registry, settings, finalized latch,
@@ -711,9 +747,21 @@ pub fn promote(
     let mut globals = Globals::load(&tx)?;
     let started_uninitialized = matches!(globals.init, InitState::Uninitialized);
     let root_hex = pubkey_bech32(pk);
+    let ctx = PromoteContext {
+        receiver,
+        root_hex: &root_hex,
+        batches,
+    };
+    let mut covered = 0usize;
     for row in rows {
-        apply_row(&tx, row, receiver, &root_hex, &mut globals)?;
+        if !apply_row(&tx, &ctx, row, None, &mut globals)? {
+            break;
+        }
+        covered += 1;
     }
+    let Some(last) = covered.checked_sub(1).map(|i| &rows[i]) else {
+        return Ok(0);
+    };
     // Genesis safety: never advance the watermark while the database is still
     // uninitialized. If this batch started uninitialized and contained no valid
     // INIT, do not bury these blocks behind the watermark: the wallet scans
@@ -727,42 +775,93 @@ pub fn promote(
     // uninitialized every data/management op is dropped as `NotInitialized`, so
     // nothing was written to `kv`/`kv_history` to lose here.
     if started_uninitialized && matches!(globals.init, InitState::Uninitialized) {
-        return Ok(());
+        return Ok(0);
     }
     // Watermark advances to the last row regardless of whether it was a
     // recognized zkv memo. The SQL filter rejected it for a reason
     // (non-text, wrong-pool, etc.) won't be true here (it already
     // passed), but if it parses as garbage we still must not re-process
     // it on the next read.
-    let last = rows.last().expect("non-empty checked above");
     write_meta_u32(&tx, META_WATERMARK_HEIGHT, last.mined_height)?;
     write_meta_blob(&tx, META_WATERMARK_TXID, &last.txid)?;
     write_meta_u32(&tx, META_WATERMARK_OUTPUT_INDEX, last.output_index)?;
     globals.persist(&tx)?;
     tx.commit()?;
-    Ok(())
+    Ok(covered)
+}
+
+/// Whether any of `voids` cancels a batch this snapshot has already replayed.
+/// There is no undoing one batch in place, so the caller wipes and rebuilds.
+pub fn replayed_a_voided_batch(conn: &Connection, voids: &[BatchVoid]) -> Result<bool> {
+    let mut stmt = conn
+        .prepare("SELECT mined_height, owners FROM batch WHERE txid = ?1 AND output_index = ?2")?;
+    for void in voids {
+        let row: Option<(u32, String)> = stmt
+            .query_row(rusqlite::params![void.txid, void.output_index], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let Some((height, owners)) = row else {
+            continue;
+        };
+        let anchor = MemoPosition {
+            height: Some(height),
+            txid: void.txid.clone(),
+            output_index: void.output_index,
+        };
+        if void.cancels(&anchor, |signer| owners.split(',').any(|o| o == signer)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What [`apply_row`] needs that is the same for every row.
+struct PromoteContext<'a> {
+    receiver: &'a str,
+    root_hex: &'a str,
+    batches: BatchContext<'a>,
+}
+
+/// One op of a batch file, applied at the row of its anchor.
+struct BatchOp<'a> {
+    text: &'a str,
+    batch: BatchRef,
 }
 
 // The persisted twin of `apply_in_memory`. Its key/value state and counters live
 // in SQLite (not in-memory maps), so it can't share `apply_in_memory`'s
 // accumulator; the shared decision (`decide` + `seq_ok` + `next_hw`) is factored
 // out, leaving only what is specific to the store.
+//
+// With `batch_op`, applies that op at `row` instead of `row`'s own memo. Returns
+// `false` for a batch that cannot be settled yet, having changed nothing.
 fn apply_row(
     tx: &Transaction<'_>,
+    ctx: &PromoteContext<'_>,
     row: &PromoteRow,
-    receiver: &str,
-    root_hex: &str,
+    batch_op: Option<BatchOp<'_>>,
     globals: &mut Globals,
-) -> Result<()> {
-    let Some(cmd) = parse_text_memo(&row.memo_text) else {
-        return Ok(());
+) -> Result<bool> {
+    let &PromoteContext {
+        receiver, root_hex, ..
+    } = ctx;
+    // As in the in-memory fold, a batch's ops do not owe a payment.
+    let (text, batch, paid) = match batch_op {
+        Some(op) => (op.text, Some(op.batch), u64::MAX),
+        None => (row.memo_text.as_str(), None, row.paid),
+    };
+    let batch_sha256 = batch.as_ref().map(|b| b.sha256.as_str());
+    let batch_index = batch.as_ref().map_or(0, |b| b.index);
+    let Some(cmd) = parse_text_memo(text) else {
+        return Ok(true);
     };
     // Reconstruct the writer's signed payload exactly as the in-memory replay
     // does (INIT binds only the receiver; every other op binds the receiver plus
     // the wire sequence; a first-line comment folds into the domain).
     let payload = payload_for(receiver, &cmd);
     let Some(signer) = recover_signer(&payload, &cmd.sig_hex) else {
-        return Ok(());
+        return Ok(true);
     };
     let signer_hex = pubkey_bech32(&signer);
 
@@ -786,7 +885,7 @@ fn apply_row(
             key = %cmd.key, seq = cmd.seq,
             "snapshot promote dropped out-of-window memo"
         );
-        return Ok(());
+        return Ok(true);
     }
 
     // Every promotable row is buried >= SAFE_DEPTH, hence Confirmed. Compute
@@ -815,7 +914,7 @@ fn apply_row(
             finalized: globals.finalized,
         },
         key_exists,
-        row.paid,
+        paid,
     );
     match outcome {
         RowOutcome::Dropped(reason) => {
@@ -870,6 +969,50 @@ fn apply_row(
                 globals.config.apply(&cmd.key, value);
                 bump_counter(tx, counter, &counter_id, current, cmd.seq)?;
             }
+            Op::Batch => {
+                let Some(anchor) = BatchAnchor::parse(&cmd.key, cmd.value.as_deref().unwrap_or(""))
+                else {
+                    return Ok(true);
+                };
+                let at = MemoPosition {
+                    height: Some(row.mined_height),
+                    txid: txid_display(&row.txid).unwrap_or_default(),
+                    output_index: row.output_index,
+                };
+                let settled = |v: &BatchVoid| v.settled;
+                let verdict = match ctx.batches.voids_of(&at, &globals.auth).map(settled).max() {
+                    None => ctx.batches.open(&anchor),
+                    Some(true) => BatchVerdict::Voided,
+                    Some(false) => return Ok(false),
+                };
+                if matches!(verdict, BatchVerdict::Missing) {
+                    return Ok(false);
+                }
+                // Whatever comes of the batch, as in `apply_in_memory`.
+                bump_counter(tx, counter, &counter_id, current, cmd.seq)?;
+                let BatchVerdict::Replay(ops) = verdict else {
+                    return Ok(true);
+                };
+                tx.execute(
+                    "INSERT INTO batch (txid, output_index, mined_height, owners)
+                     VALUES (:t, :i, :h, :owners)",
+                    named_params! {
+                        ":t": &at.txid,
+                        ":i": at.output_index,
+                        ":h": row.mined_height,
+                        ":owners": globals.auth.owners().collect::<Vec<_>>().join(","),
+                    },
+                )?;
+                for (i, text) in ops.iter().enumerate() {
+                    let batch = BatchRef {
+                        sha256: anchor.sha256.clone(),
+                        index: i as u32 + 1,
+                    };
+                    apply_row(tx, ctx, row, Some(BatchOp { text, batch }), globals)?;
+                }
+            }
+            // Acts at the anchor it names, not here (see `BatchVoid`).
+            Op::Void => {}
             Op::Version => {
                 // db-global meta change; not a per-key or registry event, so
                 // nothing is written to `kv`/`kv_history`. The version + block
@@ -911,8 +1054,8 @@ fn apply_row(
                     },
                 )?;
                 tx.execute(
-                    "INSERT INTO kv_history (mined_height, txid, output_index, key, op, value, signature, block_time, signer, seq, comment)
-                     VALUES (:h, :t, :i, :k, :op, :v, :sig, :bt, :signer, :seq, :comment)",
+                    "INSERT INTO kv_history (mined_height, txid, output_index, key, op, value, signature, block_time, signer, seq, comment, batch, batch_index)
+                     VALUES (:h, :t, :i, :k, :op, :v, :sig, :bt, :signer, :seq, :comment, :batch, :batch_index)",
                     named_params! {
                         ":h": row.mined_height,
                         ":t": &row.txid,
@@ -925,6 +1068,8 @@ fn apply_row(
                         ":signer": &signer_hex,
                         ":seq": cmd.seq as i64,
                         ":comment": &cmd.comment,
+                        ":batch": batch_sha256,
+                        ":batch_index": batch_index,
                     },
                 )?;
                 bump_counter(tx, counter, &counter_id, current, cmd.seq)?;
@@ -935,8 +1080,8 @@ fn apply_row(
                     named_params! { ":k": &cmd.key },
                 )?;
                 tx.execute(
-                    "INSERT INTO kv_history (mined_height, txid, output_index, key, op, value, signature, block_time, signer, seq, comment)
-                     VALUES (:h, :t, :i, :k, 'DEL', NULL, :sig, :bt, :signer, :seq, :comment)",
+                    "INSERT INTO kv_history (mined_height, txid, output_index, key, op, value, signature, block_time, signer, seq, comment, batch, batch_index)
+                     VALUES (:h, :t, :i, :k, 'DEL', NULL, :sig, :bt, :signer, :seq, :comment, :batch, :batch_index)",
                     named_params! {
                         ":h": row.mined_height,
                         ":t": &row.txid,
@@ -947,6 +1092,8 @@ fn apply_row(
                         ":signer": &signer_hex,
                         ":seq": cmd.seq as i64,
                         ":comment": &cmd.comment,
+                        ":batch": batch_sha256,
+                        ":batch_index": batch_index,
                     },
                 )?;
                 // Tombstone: the `kv` row is gone but the high-water persists, so
@@ -955,7 +1102,7 @@ fn apply_row(
             }
         },
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Rewrite the `auth` table to match `auth`. The registry is small (a handful
@@ -1061,11 +1208,22 @@ fn write_meta_blob(tx: &Transaction<'_>, k: &str, v: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::internal::protocol::{
-        build_init_memo, build_memo, own_section, parse_text_memo, pubkey_bech32, render_memo_text,
-        replay_audit, sign_command, signed_init_payload, signed_payload, signing_domain,
-        verify_command, AuditEntry, RowOutcome, VERSION_WINDOW,
+        build_init_memo, build_memo, encode_batch_file, own_section, parse_text_memo,
+        pubkey_bech32, render_memo_text, replay_audit, replay_with_batches, sign_command,
+        signed_init_payload, signed_payload, signing_domain, verify_command, AuditEntry,
+        BatchFiles, ReplayEntry, RowOutcome, VERSION_WINDOW,
     };
     use zcash_protocol::memo::Memo;
+
+    /// [`super::promote`] for a chain without off-chain batches.
+    fn promote(
+        conn: &mut Connection,
+        rows: &[PromoteRow],
+        receiver: &str,
+        pk: &secp256k1::PublicKey,
+    ) -> Result<usize> {
+        super::promote(conn, rows, receiver, pk, BatchContext::NONE)
+    }
 
     fn keypair() -> (secp256k1::SecretKey, secp256k1::PublicKey) {
         let sk = secp256k1::SecretKey::from_secret_bytes([0x42u8; 32]).unwrap();
@@ -2981,6 +3139,7 @@ mod tests {
                 text,
                 status: WriteStatus::Confirmed,
                 paid: 0,
+                output_index: 0,
             }),
             addr,
             &root_pk,
@@ -3037,7 +3196,7 @@ mod tests {
             (op_memo_text(&w_sk, addr, Op::Set, "plain", Some("x")), 1000),
             (config("min_write_zat", "off", 1), 0),
             (op_memo_text_v(&w_sk, addr, Op::Set, &mine, Some("3"), 1), 0),
-            (config("offchain", "on", 0), 0),
+            (config("not_invented_yet", "on", 0), 0),
             (op_memo_text(&root_sk, addr, Op::Set, "other", Some("y")), 0),
         ];
         let rows = memos
@@ -3066,11 +3225,15 @@ mod tests {
                 text: r.memo_text.clone(),
                 status: WriteStatus::Confirmed,
                 paid: r.paid,
+                output_index: r.output_index,
             }),
             addr,
             &root_pk,
         );
-        assert_eq!(audit.config.unsupported(), vec!["offchain on".to_owned()]);
+        assert_eq!(
+            audit.config.unsupported(),
+            vec!["not_invented_yet on".to_owned()]
+        );
 
         for split in 0..=rows.len() {
             let mut conn = fresh();
@@ -3090,6 +3253,126 @@ mod tests {
             );
             assert_eq!(seed.kv_versions[&mine], 2, "split {split}");
             assert_eq!(seed.target_versions["config:min_write_zat"], 2);
+        }
+    }
+
+    /// A batch must come out the same on the persisted path as in memory,
+    /// wherever the promote boundary falls and whatever became of the batch.
+    #[test]
+    fn promote_agrees_with_replay_on_batches_at_every_split() {
+        struct OneFile(String, Option<Vec<u8>>);
+        impl BatchFiles for OneFile {
+            fn load(&self, sha256: &str) -> Option<Vec<u8>> {
+                self.1.clone().filter(|_| self.0 == sha256)
+            }
+        }
+
+        let (sk, pk) = keypair();
+        let addr = "zkv1test1";
+        let set = |k: &str, v: &str, n| op_memo_text_v(&sk, addr, Op::Set, k, Some(v), n);
+        let file =
+            encode_batch_file(&[set("a", "2", 1), set("b", "1", 0), set("a", "stale", 0)]).unwrap();
+        let anchor = BatchAnchor::for_file(&file, &"A".repeat(43)).unwrap();
+        let rows: Vec<PromoteRow> = [
+            init_memo_text(&sk, addr),
+            op_memo_text(&sk, addr, Op::Config, "offchain", Some("on")),
+            set("a", "1", 0),
+            op_memo_text(
+                &sk,
+                addr,
+                Op::Batch,
+                &anchor.sha256,
+                Some(&anchor.to_value()),
+            ),
+            set("a", "3", 2),
+            op_memo_text(
+                &sk,
+                addr,
+                Op::Void,
+                &txid_display(&synth_txid(4)).unwrap(),
+                Some("0"),
+            ),
+            set("c", "1", 0),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| promote_row(i as u8 + 1, 100 + i as u32, text))
+        .collect();
+        let (anchor_row, void_row) = (3, 5);
+        let position = |row: &PromoteRow| MemoPosition {
+            height: Some(row.mined_height),
+            txid: txid_display(&row.txid).unwrap(),
+            output_index: row.output_index,
+        };
+        let void = |settled| {
+            let row = &rows[void_row];
+            let memo = &row.memo_text;
+            BatchVoid::from_memo(memo, addr, position(row), true, settled).unwrap()
+        };
+
+        let held = Some(file);
+        for (name, file, voids, promotable, history) in [
+            ("replayed", held.clone(), vec![], 7, 6),
+            ("missing", None, vec![], anchor_row, 2),
+            ("invalid", Some(b"junk".to_vec()), vec![], 7, 4),
+            ("voided", held.clone(), vec![void(true)], 7, 4),
+            ("voided, no file", None, vec![void(true)], 7, 4),
+            ("void not settled", held, vec![void(false)], anchor_row, 2),
+        ] {
+            // "a" is written at sequence 2 after the batch, which still counts
+            // when the batch does not: it is within the forward window.
+            let files = OneFile(anchor.sha256.clone(), file);
+            let batches = BatchContext {
+                files: &files,
+                voids: &voids,
+            };
+            let replay = |rows: &[PromoteRow], seed| {
+                let entries = rows.iter().map(|r| ReplayEntry {
+                    text: r.memo_text.clone(),
+                    status: WriteStatus::Confirmed,
+                    txid: txid_display(&r.txid).unwrap(),
+                    block_time: r.block_time,
+                    paid: r.paid,
+                    mined_height: Some(r.mined_height),
+                    output_index: r.output_index,
+                });
+                replay_with_batches(entries, seed, addr, &pk, false, batches).unwrap()
+            };
+            let want = replay(&rows, None);
+            for split in 0..=rows.len() {
+                let mut conn = fresh();
+                let mut covered = 0;
+                for end in [split, rows.len()] {
+                    let new = &rows[covered..end.max(covered)];
+                    covered += super::promote(&mut conn, new, addr, &pk, batches).unwrap();
+                    let seed = load_seed(&conn, SeedKeys::All).unwrap();
+                    let got = replay(&rows[covered..], Some(seed));
+                    let at = format!("{name}, split {split}, covered {covered}");
+                    let values = |r: &ReplayResult| -> Vec<_> {
+                        let of = |ks: &KeyState| ks.confirmed.clone();
+                        r.state.iter().map(|(k, ks)| (k.clone(), of(ks))).collect()
+                    };
+                    assert_eq!(values(&got), values(&want), "{at}");
+                    assert_eq!(got.kv_versions, want.kv_versions, "{at}");
+                    assert_eq!(got.target_versions, want.target_versions, "{at}");
+                    assert_eq!(got.halted, want.halted, "{at}");
+                }
+                assert_eq!(covered, promotable, "{name}, split {split}");
+                let rows: u32 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM kv_history WHERE op != 'INIT'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(rows + 1, history, "{name}");
+                // Only a snapshot that replayed the batch is undone by a VOID.
+                assert_eq!(
+                    replayed_a_voided_batch(&conn, &[void(false)]).unwrap(),
+                    name == "replayed",
+                    "{name}"
+                );
+            }
         }
     }
 

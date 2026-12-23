@@ -360,7 +360,7 @@ pub async fn read_sync(
             // moments ago has confirmed and its `pending.toml` row is ready to
             // drop. A caller whose reads always skip (a warm wallet on a quiet
             // chain) would otherwise never prune at all.
-            prune_pending(db_name);
+            after_sync(db_name, conn).await;
             return Ok(height);
         }
     }
@@ -370,7 +370,7 @@ pub async fn read_sync(
         .sync_wallet(engine_wallet_name(engine, db_name), cancel)
         .await?
         .scanned_height;
-    prune_pending(db_name);
+    after_sync(db_name, conn).await;
     Ok(height)
 }
 
@@ -379,6 +379,16 @@ pub(crate) fn engine_wallet_name<'a>(engine: &crate::engine::Engine, db_name: &'
     match engine.kind() {
         crate::engine::EngineKind::Own => crate::engine::WALLET,
         crate::engine::EngineKind::Fleet { .. } => db_name,
+    }
+}
+
+/// What every caller of the node's sync owes afterwards, because the node knows
+/// nothing about it: prune `pending.toml`, and download the off-chain batch
+/// files the new blocks point at.
+pub(crate) async fn after_sync(db_name: &str, conn: &ConnectionArgs) {
+    prune_pending(db_name);
+    if let Err(e) = super::blobs::fetch_missing(db_name, conn).await {
+        tracing::warn!("fetching off-chain batch files: {e:#}");
     }
 }
 
@@ -394,7 +404,7 @@ pub(crate) fn engine_wallet_name<'a>(engine: &crate::engine::Engine, db_name: &'
 ///
 /// Best effort by design: an unreadable wallet database is the caller's
 /// problem to report, not a reason to fail a sync that otherwise succeeded.
-pub(crate) fn prune_pending(db_name: &str) {
+fn prune_pending(db_name: &str) {
     if let Ok((_, db_data_path)) = get_db_paths(db_name) {
         gc_pending(db_name, &db_data_path);
     }

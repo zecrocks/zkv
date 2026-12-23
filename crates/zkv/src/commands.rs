@@ -54,6 +54,9 @@ pub(crate) fn gate_read(
             crate::internal::protocol::MAX_DB_VERSION,
         );
     }
+    if let Some(halted) = &state.halted {
+        eprintln!("warning: {halted}; showing the database as it was before that batch");
+    }
     if let Some(warning) = version.upgrade_warning() {
         eprintln!("warning: {warning}");
     }
