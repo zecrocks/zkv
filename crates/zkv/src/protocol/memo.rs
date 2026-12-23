@@ -49,6 +49,11 @@ fn memo_line1(op: Op, key: &str, value: Option<&str>) -> String {
             Some(v) => format!("{WIRE_MAGIC} VERSION {key} {v}"),
             None => format!("{WIRE_MAGIC} VERSION {key}"),
         },
+        // CONFIG carries the setting's value the same way.
+        Op::Config => match value {
+            Some(v) => format!("{WIRE_MAGIC} CONFIG {key} {v}"),
+            None => format!("{WIRE_MAGIC} CONFIG {key}"),
+        },
     }
 }
 
@@ -157,6 +162,7 @@ pub fn build_memo_with_comment(
         (Op::WriterDel, Some(_)) => bail!("WRITERDEL takes no value"),
         (Op::Finalize, Some(_)) => bail!("FINALIZE takes no value"),
         (Op::Version, None) => bail!("VERSION requires a block-flags value"),
+        (Op::Config, None) => bail!("CONFIG requires a value"),
         _ => {}
     }
 
@@ -203,6 +209,8 @@ pub struct ZkvCommand {
 ///   the trailing hex run as the signature. For `OWNER*`/`WRITER*`, `KEY` is
 ///   the target's canonical `zkvid1…` pubkey and `VALUE` (WRITERADD only) is
 ///   the capability scope.
+/// - `CONFIG`: `"ZKV0 CONFIG <setting> <value>\n<sig>"`, the value being the rest
+///   of the line (the same collapsed-newline fallback applies).
 /// - `FINALIZE`: `"ZKV0 FINALIZE\n<sig>"` (header-only, carrying no key and
 ///   no value; the same collapsed-newline fallback applies).
 /// - `SETL`: `"ZKV0 SETL KEY <byte_len>\n<value bytes>\n<sig>"`.
@@ -414,6 +422,17 @@ fn parse_two_section(line1: &str, rest: &str) -> Result<ZkvCommand, MemoReject> 
             let (seq, sig) = parse_trailing_sig(rest)?;
             (Some(v.to_owned()), seq, sig)
         }
+        // CONFIG carries its value in the same position. An unknown setting or
+        // value still parses: the reader has to know it is there to refuse it
+        // (see [`ConfigState::unsupported`]).
+        Op::Config => {
+            let v = tokens
+                .next()
+                .filter(|v| !v.is_empty())
+                .ok_or(MemoReject::Malformed(MemoFormat::MissingConfigValue))?;
+            let (seq, sig) = parse_trailing_sig(rest)?;
+            (Some(v.to_owned()), seq, sig)
+        }
         // INIT: trailing tokens (reserved for future config) are optional.
         Op::Init => {
             let echo = tokens.next().map(|s| s.to_owned());
@@ -541,6 +560,13 @@ fn parse_collapsed(text: &str) -> Result<ZkvCommand, MemoReject> {
             }
             Some(v.to_owned())
         }
+        Op::Config => Some(
+            tokens
+                .next()
+                .filter(|v| !v.is_empty())
+                .ok_or(MemoReject::Malformed(MemoFormat::MissingConfigValue))?
+                .to_owned(),
+        ),
         Op::Del | Op::OwnerAdd | Op::OwnerDel | Op::WriterDel => {
             if tokens.next().is_some() {
                 return Err(MemoReject::Malformed(MemoFormat::WrongArity { op }));

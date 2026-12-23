@@ -88,9 +88,9 @@ use std::collections::HashSet;
 
 pub use crate::internal::funding::{FundingDirection, FundingResult, FundingTx};
 pub use crate::protocol::{
-    AuditResult, AuditRow, AuthRegistry, Authority, BlockCap, BlockSet, DropReason, HistoryEntry,
-    HistoryResult, HistoryStatus, InitState, KeyPrefix, MemoFormat, ReplayResult, RevokedRole,
-    RowOutcome, Scope, VersionState, MAX_DB_VERSION,
+    AuditResult, AuditRow, AuthRegistry, Authority, BlockCap, BlockSet, ConfigState, DropReason,
+    HistoryEntry, HistoryResult, HistoryStatus, InitState, KeyPrefix, MemoFormat, ReplayResult,
+    RevokedRole, RowOutcome, Scope, Setting, VersionState, MAX_DB_VERSION,
 };
 
 use zcash_keys::keys::UnifiedFullViewingKey;
@@ -105,8 +105,8 @@ use crate::{
         pending,
         protocol::PendingOp,
         state::{
-            cached_version, load_audit, load_history_page, load_state_with_height, wallet_tip,
-            HistoryOrder,
+            cached_version, load_audit, load_history_page, load_state_for, load_state_with_height,
+            wallet_tip, HistoryOrder,
         },
         sync::{read_sync, CancelFlag, NEAR_TIP_TOLERANCE},
         write::{
@@ -121,7 +121,8 @@ use crate::{
 /// One operation in a batch ("sendmany") write; see [`Database::write_many`].
 ///
 /// A batch is broadcast as a single transaction (one ZIP-317 fee, one txid)
-/// carrying one zero-value memo output per op. Ops are applied in order; the
+/// carrying one memo output per op (zero-value, or `min_write_zat` for an open
+/// write). Ops are applied in order; the
 /// read path already handles such multi-output transactions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteOp {
@@ -337,6 +338,17 @@ pub enum ZkvError {
         operation: GatedOp,
     },
 
+    /// The database's owner has put settings in force (`CONFIG` memos) that
+    /// this build does not know. A setting can change which writes count, so
+    /// rather than show state other readers would disagree with, reads and
+    /// writes are refused. `settings` names them, each as `name value`.
+    #[error(
+        "this database uses settings this build does not support ({}); update zkv to the \
+         latest version",
+        .settings.join(", ")
+    )]
+    UnsupportedConfig { settings: Vec<String> },
+
     /// Catch-all for errors not yet captured by a structured variant.
     #[error(transparent)]
     Other(#[from] anyhow::Error),
@@ -394,6 +406,19 @@ pub fn require_supported(version: &VersionState, operation: GatedOp) -> Result<(
         })
     } else {
         Ok(())
+    }
+}
+
+/// Check a freshly-read [`ConfigState`]: `Err(ZkvError::UnsupportedConfig)` when
+/// a setting this build cannot honor is in force. [`Database::read`],
+/// [`Database::get`] and [`Database::history`] already do this; it is here for
+/// callers that hold a [`ReplayResult`] of their own.
+pub fn require_supported_config(config: &ConfigState) -> Result<()> {
+    let settings = config.unsupported();
+    if settings.is_empty() {
+        Ok(())
+    } else {
+        Err(ZkvError::UnsupportedConfig { settings })
     }
 }
 
@@ -1086,8 +1111,9 @@ impl Database {
     pub fn read_at(&self, min_confs: impl Into<Confirmations>) -> Result<ReadResult> {
         let min_confs = min_confs.into().as_u32();
         let (mut replay, tip) =
-            load_state_with_height(&self.name, min_confs, /* strict = */ false)
+            load_state_with_height(&self.name, min_confs, /* strict = */ false, None)
                 .map_err(ZkvError::Other)?;
+        require_supported_config(&replay.config)?;
         merge_pending(&self.name, &mut replay, min_confs);
         Ok(ReadResult {
             replay,
@@ -1097,17 +1123,32 @@ impl Database {
         })
     }
 
+    /// The replayed state narrowed to `keys` (see [`load_state_for`]), with
+    /// `pending.toml` merged in. With no keys, only the database-wide facts.
+    fn read_only_keys(
+        &self,
+        min_confs: impl Into<Confirmations>,
+        keys: &[&str],
+    ) -> Result<ReplayResult> {
+        let min_confs = min_confs.into().as_u32();
+        let mut replay = load_state_for(&self.name, min_confs, /* strict = */ false, keys)
+            .map_err(ZkvError::Other)?;
+        merge_pending(&self.name, &mut replay, min_confs);
+        Ok(replay)
+    }
+
     /// Convenience: return the confirmed value for `key`, or `None` if
-    /// the key is unset or only has pending writes.
+    /// the key is unset or only has pending writes. Reads only that key, so it
+    /// costs the same however many keys the database holds.
     pub fn get(&self, key: &str, min_confs: impl Into<Confirmations>) -> Result<Option<String>> {
-        let result = self.read(min_confs)?;
+        let result = self.read_only_keys(min_confs, &[key])?;
+        require_supported_config(&result.config)?;
         Ok(result.state.get(key).and_then(|ks| ks.confirmed.clone()))
     }
 
     /// Read the current INIT state at the configured depth.
     pub fn init_state(&self, min_confs: impl Into<Confirmations>) -> Result<InitState> {
-        let result = self.read(min_confs)?;
-        Ok(result.init)
+        Ok(self.read_only_keys(min_confs, &[])?.init)
     }
 
     /// Load one page of the append-only write history (SET/DEL + the genesis
@@ -1133,6 +1174,7 @@ impl Database {
         offset: u32,
     ) -> Result<HistoryResult> {
         let min_confs = min_confs.into().as_u32();
+        require_supported_config(&self.config(min_confs)?)?;
         load_history_page(
             &self.name,
             min_confs,
@@ -1174,6 +1216,7 @@ impl Database {
         txid: &str,
     ) -> Result<HistoryResult> {
         let min_confs = min_confs.into().as_u32();
+        require_supported_config(&self.config(min_confs)?)?;
         load_history_page(
             &self.name,
             min_confs,
@@ -1353,7 +1396,7 @@ impl Database {
 
     /// Send a plain ZEC value transfer to any Zcash address librustzcash
     /// supports (transparent, Sapling, unified, or TEX), distinct from a zkv
-    /// write, which is a zero-value memo to this database's own address.
+    /// write, which is a memo to this database's own address.
     /// `amount` is a decimal ZEC string (e.g. `"0.01"`). Validates the
     /// recipient against this database's network, syncs, then signs and
     /// broadcasts. Returns the txid.
@@ -1471,7 +1514,7 @@ impl Database {
     /// when INIT confirmed. Use it to answer "who can write to this database,
     /// and with what scope? See [`AuthRegistry`], [`Authority`], [`Scope`].
     pub fn roles(&self, min_confs: impl Into<Confirmations>) -> Result<AuthRegistry> {
-        Ok(self.read(min_confs)?.auth)
+        Ok(self.read_only_keys(min_confs, &[])?.auth)
     }
 
     /// The database's required protocol version and the capabilities an
@@ -1479,7 +1522,34 @@ impl Database {
     /// the requested depth. Pair with [`require_supported`] /
     /// [`VersionState::upgrade_warning`] to gate or warn. Does not sync first.
     pub fn version(&self, min_confs: impl Into<Confirmations>) -> Result<VersionState> {
-        Ok(self.read(min_confs)?.version)
+        Ok(self.read_only_keys(min_confs, &[])?.version)
+    }
+
+    /// The database's settings, projected from `CONFIG` memos at the requested
+    /// depth. Does not sync first, and unlike [`Database::read`] it succeeds
+    /// when a setting this build does not know is in force, so a caller can
+    /// report it.
+    pub fn config(&self, min_confs: impl Into<Confirmations>) -> Result<ConfigState> {
+        Ok(self.read_only_keys(min_confs, &[])?.config)
+    }
+
+    /// Change one of the database's settings (see [`Setting`]). `off` returns
+    /// any setting to its default. Owner-only; takes effect for the writes
+    /// after it once it confirms. Returns the txid.
+    ///
+    /// Refuses a value the setting does not take, because readers stop trusting
+    /// a database whose settings they cannot understand. For the same reason
+    /// `setting` is a name rather than a [`Setting`]: `off` also clears one that
+    /// a newer build put in force and this one does not know.
+    pub async fn set_config(&self, setting: &str, value: &str) -> Result<String> {
+        self.do_manage(false, Op::Config, setting, Some(value.to_owned()))
+            .await
+    }
+
+    /// Like [`Database::set_config`] but skips the pre-broadcast sync.
+    pub async fn set_config_no_sync(&self, setting: &str, value: &str) -> Result<String> {
+        self.do_manage(true, Op::Config, setting, Some(value.to_owned()))
+            .await
     }
 
     /// The tombstones of the authorization registry: pubkeys that once held
@@ -1563,7 +1633,7 @@ impl Database {
     /// database against all further writes. Pure-local like the other reads;
     /// reflects the last [`Database::sync`].
     pub fn is_finalized(&self, min_confs: impl Into<Confirmations>) -> Result<bool> {
-        Ok(self.read(min_confs)?.finalized)
+        Ok(self.read_only_keys(min_confs, &[])?.finalized)
     }
 
     /// Sign + build a management memo into a [`PreparedWrite`] without
@@ -1592,7 +1662,7 @@ impl Database {
         no_sync: bool,
         op: Op,
         target: &str,
-        scope: Option<String>,
+        arg: Option<String>,
     ) -> Result<String> {
         let engine = self.write_engine(no_sync).await?;
         let out = manage_and_broadcast(
@@ -1602,7 +1672,7 @@ impl Database {
             no_sync,
             op,
             target,
-            scope.as_deref(),
+            arg.as_deref(),
             None,
         )
         .await
@@ -1927,9 +1997,12 @@ fn map_write_error(e: anyhow::Error) -> ZkvError {
     };
     match we {
         WriteError::WatchOnly { .. } => ZkvError::WatchOnly,
-        WriteError::UnauthorizedData { .. } | WriteError::OwnerOnly { .. } => {
-            ZkvError::Unauthorized(we.to_string())
-        }
+        WriteError::UnauthorizedData { .. }
+        | WriteError::OutsideOwnSection { .. }
+        | WriteError::OwnerOnly { .. } => ZkvError::Unauthorized(we.to_string()),
+        WriteError::UnsupportedConfig { settings } => ZkvError::UnsupportedConfig {
+            settings: settings.clone(),
+        },
         WriteError::NotInitialized { .. } => ZkvError::NotInitialized,
         WriteError::Initializing { done, required, .. } => ZkvError::Initializing {
             done: *done,

@@ -21,6 +21,7 @@ use zcash_protocol::{
 
 mod address;
 mod auth;
+mod config;
 mod memo;
 mod replay;
 mod sign;
@@ -31,6 +32,7 @@ mod version;
 
 pub use address::*;
 pub use auth::*;
+pub use config::*;
 pub use memo::*;
 pub use replay::*;
 pub use sign::*;
@@ -40,7 +42,10 @@ pub use version::*;
 // Crate-internal helpers (pub(crate) in their modules), surfaced here so the
 // test module and other crate modules reach them without widening the public
 // (semver-covered) protocol API.
-pub(crate) use replay::{bump_hw, seq_in_window};
+pub(crate) use config::management_counter;
+#[cfg(test)]
+pub(crate) use replay::seq_in_window;
+pub(crate) use replay::{next_hw, seq_ok};
 pub(crate) use sign::parse_sig_line;
 pub(crate) use types::{MAGIC_PREFIX, SIGNED_MAGIC, SIG_HEX_LEN, WIRE_MAGIC};
 

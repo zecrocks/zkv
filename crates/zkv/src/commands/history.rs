@@ -11,7 +11,7 @@ use crate::{
         protocol::{
             AuditResult, AuditRow, HistoryEntry, HistoryResult, HistoryStatus, Op, RowOutcome,
         },
-        state::{load_audit, load_history_page, load_state, HistoryOrder},
+        state::{load_audit, load_history_page, load_state_for, HistoryOrder},
         sync::{read_sync_tolerance, read_sync_with_status},
     },
 };
@@ -156,7 +156,7 @@ impl Command {
         // newer than this build, and refuse on `blockread`/`blockall`. One extra
         // replay pass; `history` is an explicit, non-hot command.
         crate::commands::gate_read(
-            &load_state(&name, self.confirmations, false)?.version,
+            &load_state_for(&name, self.confirmations, false, &[])?,
             &name,
         )?;
 

@@ -10,7 +10,7 @@ use crate::{
     internal::{
         pending,
         protocol::{HistoryStatus, InitState, KeyState, Op, PendingOp},
-        state::{load_history_page, load_state, HistoryOrder},
+        state::{load_history_page, load_state, load_state_for, HistoryOrder},
         sync::{read_sync_tolerance, read_sync_with_status},
     },
 };
@@ -84,11 +84,15 @@ impl Command {
         }
 
         let min_confs = self.confirmations;
-        let mut result = load_state(&name, min_confs, self.strict)?;
+        let mut result = match self.key.as_deref() {
+            Some(key) => load_state_for(&name, min_confs, self.strict, &[key])?,
+            None => load_state(&name, min_confs, self.strict)?,
+        };
 
-        // Version gate: warn if the database is newer than this build, and
-        // refuse to display state when the controlling VERSION memo blocks reads.
-        crate::commands::gate_read(&result.version, &name)?;
+        // Warn if the database is newer than this build, and refuse to display
+        // state when the controlling VERSION memo blocks reads or a setting this
+        // build does not know is in force.
+        crate::commands::gate_read(&result, &name)?;
 
         match &result.init {
             InitState::Uninitialized => {

@@ -899,6 +899,9 @@ impl From<ZkvError> for ApiError {
             ZkvError::ClientUpgradeRequired { .. } => {
                 (StatusCode::UPGRADE_REQUIRED, "client_upgrade_required")
             }
+            ZkvError::UnsupportedConfig { .. } => {
+                (StatusCode::UPGRADE_REQUIRED, "unsupported_config")
+            }
             ZkvError::Other(_) => (StatusCode::INTERNAL_SERVER_ERROR, "error"),
         };
         let (available, required, pending) = match &e {

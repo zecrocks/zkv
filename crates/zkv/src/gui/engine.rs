@@ -2686,6 +2686,7 @@ mod tests {
                     RowOutcome::Dropped(DropReason::LastOwnerProtected),
                 ),
             ],
+            config: Default::default(),
             init: InitState::Initialized,
             state: BTreeMap::new(),
             auth: Default::default(),

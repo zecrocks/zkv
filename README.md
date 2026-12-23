@@ -111,6 +111,7 @@ roles owner  add|remove <pubkey>
 roles writer add <pubkey> <scope> [--prefix <p>] | remove <pubkey>
 
 # admin (owner-only)
+admin config [<setting> [<value>]]  show or change the db's settings
 admin finalize            permanently seal the db
 admin sign   <op> ...     sign a memo, print, don't broadcast
 admin verify <memo>       verify signature/authorization
@@ -142,8 +143,8 @@ standard `uview1…`. The **root** signing key is derived from the UFVK's
 transparent component at `m/44'/<coin>'/<account>'/0/0`; it broadcasts INIT and
 becomes owner #1.
 
-A write is a zero-value shielded output to the address-derived UA carrying a
-`Memo::Text`. Wire magic is `ZKV0`.
+A write is a shielded output to the address-derived UA carrying a `Memo::Text`,
+zero-value unless the database charges for open writes (below). Wire magic is `ZKV0`.
 
 ```
 ZKV0 INIT      <zkv_addr>            root key only; first valid wins
@@ -154,6 +155,7 @@ ZKV0 OWNERADD  <pubkey>              owner only; grant owner
 ZKV0 OWNERDEL  <pubkey>              owner only; revoke owner (last owner kept)
 ZKV0 WRITERADD <pubkey> <scope> [<prefix>]  owner only; grant/overwrite scoped writer
 ZKV0 WRITERDEL <pubkey>              owner only; revoke writer
+ZKV0 CONFIG    <setting> <value>     owner only; change a database setting
 ZKV0 FINALIZE                        owner only; seal db; all later writes drop
 ZKV0 VERSION   <n> <flags>           owner only; gate client epoch (honor-only)
 ```
@@ -168,8 +170,8 @@ signature. The signature covers
   string. So a corrected birthday or re-encoded UFVK keeps history valid; a
   rotated UFVK is a different, empty database. Cross-database and cross-network
   replay are impossible by construction.
-- **Replay protection** folds a per-key (data ops) or per-target (management
-  ops) compare-and-swap sequence into the domain. Honored within a
+- **Replay protection** folds a per-key (data ops), per-target (management
+  ops) or per-setting (`CONFIG`) compare-and-swap sequence into the domain. Honored within a
   bounded-forward window `current ..= current+256`: a verbatim re-broadcast
   (below the window) drops as `StaleVersion`; the forward slack keeps an
   in-flight write from stranding later ones; the bound blocks freeze-by-jump.
@@ -208,6 +210,35 @@ A grant can be confined to a key prefix: `roles writer add zkvid1… CREATE,UPDA
 --prefix names/bob` lets that key write `names/bob` and anything under
 `names/bob/`, but not `names/bobby` or any other key (prefixes match whole `/`
 segments). Owners are never confined.
+
+**Open writes.** An owner can let anyone write, each key only under its own
+section of the database:
+
+```
+zkv admin config open_namespaces on    # anyone may write under ~<their zkvid>/
+zkv admin config min_write_zat 10000   # and each such write must pay 0.0001 ZEC
+zkv admin config                       # show the settings
+zkv --db board set '~zkvid1…/bio' hi --as me   # a member of the public, writing
+```
+
+Readers recover the signer from the signature, so a write under `~<zkvid>/`
+counts only if that key signed it. Who broadcast it does not matter. Both
+settings are `off` by default, and setting either back to `off` stops it from
+that point on without touching what was already written.
+
+- **Owners keep full control**: they can write or delete any key, in anyone's
+  section. Granted writers keep their grants. Neither pays the minimum for what
+  their role covers.
+- **The minimum payment goes to the database's own address**, i.e. to whoever
+  holds its spending key, as the value of the output that carries the memo.
+  `zkv set` pays it for you; `zkv admin sign` tells you how much to send. A write that
+  pays less is ignored, and can be sent again with the right amount.
+- A write is judged by the settings confirmed when it lands. Raising the price
+  can strand a write that was already on its way at the old one.
+- **Unknown settings stop everything.** A setting can change which writes count,
+  so a client that meets one it does not know refuses to read or write rather
+  than show state others would disagree with. `zkv admin config` still works
+  there, and `off` clears any setting.
 
 **Read.** Filter memos to the UFVK and the database's pool, drop bad signatures,
 sort by `(mined_height, txid, output_index)`, replay SET/DEL into a map, but
@@ -280,8 +311,8 @@ skips it. Library consumers use `zkv::shallow::ShallowClient`
   if you need strictness), and a `SeqOrderMismatch` warning flags the
   rebroadcast tell.
 - **Delegated writers show `verified: false`** (the owner/writer registry
-  needs a full replay); their writes never win a key.
-- **Role/lifecycle changes are not applied.** OWNER*/WRITER*/FINALIZE/VERSION
+  needs a full replay), and so do open writes; their writes never win a key.
+- **Role/lifecycle changes are not applied.** OWNER*/WRITER*/CONFIG/FINALIZE/VERSION
   memos in the window surface as warnings only.
 - **lightwalletd is trusted for completeness**: it can't forge values, but it
   can omit blocks or transactions.

@@ -3556,6 +3556,7 @@ fn confirmed_entry(text: String) -> AuditEntry {
         txid: String::new(),
         text,
         status: WriteStatus::Confirmed,
+        paid: 0,
     }
 }
 
@@ -3566,6 +3567,7 @@ fn confirming_entry(text: String, done: u32, required: u32) -> AuditEntry {
         txid: String::new(),
         text,
         status: WriteStatus::Confirming { done, required },
+        paid: 0,
     }
 }
 
@@ -3574,19 +3576,13 @@ fn history_folding_attributes_delegated_writer_and_authorization() {
     // In a multi-signer database, a delegated writer's confirmed write is
     // attributed to the *writer* (not root) and `verified` reflects real
     // authorization: in-scope writes verify, out-of-scope ones don't.
-    use std::collections::BTreeMap;
     let (root_sk, root_pk) = keypair();
     let (w_sk, w_pk) = keypair_from(0x33);
     let addr = "zkv1test1";
     let root_hex = pubkey_bech32(&root_pk);
     let w_hex = pubkey_bech32(&w_pk);
 
-    let mut init = InitState::Uninitialized;
-    let mut auth = AuthRegistry::default();
-    let mut finalized = false;
-    let mut state: BTreeMap<String, KeyState> = BTreeMap::new();
-    let mut kv_versions: BTreeMap<String, u64> = BTreeMap::new();
-    let mut target_versions: BTreeMap<String, u64> = BTreeMap::new();
+    let mut acc = ReplayResult::default();
     let mut fold = |text: String| {
         history_entry_folding(
             addr,
@@ -3596,14 +3592,10 @@ fn history_folding_attributes_delegated_writer_and_authorization() {
             None,
             String::new(),
             0,
+            0,
             HistoryStatus::Confirmed { confirmations: 10 },
             &WriteStatus::Confirmed,
-            &mut init,
-            &mut auth,
-            &mut finalized,
-            &mut state,
-            &mut kv_versions,
-            &mut target_versions,
+            &mut acc,
         )
     };
 
@@ -5129,8 +5121,8 @@ fn prefixed_writer_is_confined_to_its_prefix() {
         key,
         key_exists: false,
     };
-    assert!(res.auth.may_write(&write("names/bob/www")));
-    assert!(!res.auth.may_write(&write("names/bobby")));
+    assert!(res.auth.may_write(&write("names/bob/www"), &res.config));
+    assert!(!res.auth.may_write(&write("names/bobby"), &res.config));
 }
 
 #[test]
@@ -5158,4 +5150,393 @@ fn revoked_writer_keeps_its_prefix() {
     assert_eq!(revoked.len(), 1);
     assert_eq!(revoked[0].capabilities, vec!["CREATE"]);
     assert_eq!(revoked[0].prefix.as_deref(), Some("names/bob"));
+}
+
+// --- CONFIG, open writes and the minimum payment ------------------------
+
+fn paying(text: String, paid: u64) -> AuditEntry {
+    AuditEntry {
+        paid,
+        ..confirmed_entry(text)
+    }
+}
+
+/// INIT by root, then the settings, each confirmed.
+fn configured(sk: &secp256k1::SecretKey, addr: &str, settings: &[(&str, &str)]) -> Vec<AuditEntry> {
+    std::iter::once(init_memo(sk, addr))
+        .chain(
+            settings
+                .iter()
+                .map(|(k, v)| op_memo(sk, addr, Op::Config, k, Some(v))),
+        )
+        .map(confirmed_entry)
+        .collect()
+}
+
+#[test]
+fn setting_values_are_strict() {
+    use zcash_protocol::value::MAX_MONEY;
+    for (setting, good, bad) in [
+        (
+            Setting::OpenNamespaces,
+            vec!["on".to_owned(), "off".to_owned()],
+            vec!["ON".to_owned(), "true".to_owned(), String::new()],
+        ),
+        (
+            Setting::MinWriteZat,
+            vec![
+                "off".to_owned(),
+                "0".to_owned(),
+                "1000".to_owned(),
+                MAX_MONEY.to_string(),
+            ],
+            vec![
+                "on".to_owned(),
+                "01".to_owned(),
+                "+1".to_owned(),
+                "-1".to_owned(),
+                "1.5".to_owned(),
+                (MAX_MONEY + 1).to_string(),
+            ],
+        ),
+    ] {
+        for v in good {
+            assert!(setting.accepts(&v), "{setting:?} {v:?}");
+        }
+        for v in bad {
+            assert!(!setting.accepts(&v), "{setting:?} {v:?}");
+        }
+        assert_eq!(Setting::parse(setting.as_str()), Some(setting));
+    }
+}
+
+#[test]
+fn own_section_is_exactly_the_signers() {
+    let me = pubkey_bech32(&keypair_from(7).1);
+    let other = pubkey_bech32(&keypair_from(8).1);
+    let section = own_section(&me);
+    assert!(in_own_section(&me, &format!("{section}name")));
+    assert!(in_own_section(&me, &format!("{section}a/b")));
+    assert!(!in_own_section(&me, &section), "the bare section");
+    assert!(!in_own_section(&me, &format!("~{me}")));
+    assert!(!in_own_section(&me, &format!("~{me}x/a")));
+    assert!(!in_own_section(&me, &format!("{me}/a")), "no tilde");
+    assert!(!in_own_section(&me, &format!("x{section}a")));
+    assert!(!in_own_section(&me, &format!("{}a", own_section(&other))));
+}
+
+#[test]
+fn config_memo_round_trips_including_collapsed_newline() {
+    let (sk, _) = keypair();
+    let memo = op_memo_v(&sk, "zkv1test1", Op::Config, "min_write_zat", Some("5"), 3);
+    assert!(memo.starts_with("ZKV0 CONFIG min_write_zat 5\n"));
+    for text in [memo.clone(), memo.replace('\n', " ")] {
+        let cmd = parse_text_memo(&text).expect("parses");
+        assert_eq!(cmd.op, Op::Config);
+        assert_eq!(cmd.key, "min_write_zat");
+        assert_eq!(cmd.value.as_deref(), Some("5"));
+        assert_eq!(cmd.seq, 3);
+    }
+}
+
+#[test]
+fn config_without_a_value_is_malformed() {
+    assert_eq!(
+        parse_text_memo_detailed(&format!("ZKV0 CONFIG open_namespaces\n{}", sig_hex_stub())),
+        Err(MemoReject::Malformed(MemoFormat::MissingConfigValue)),
+    );
+}
+
+#[test]
+fn open_writes_are_off_until_configured_and_then_confined() {
+    let (root_sk, root_pk) = keypair();
+    let (w_sk, w_pk) = keypair_from(0x61);
+    let addr = "zkv1test1";
+    let mine = format!("{}bio", own_section(&pubkey_bech32(&w_pk)));
+    let theirs = format!("{}bio", own_section(&pubkey_bech32(&root_pk)));
+
+    let mut memos = vec![
+        confirmed_entry(init_memo(&root_sk, addr)),
+        confirmed_entry(op_memo(&w_sk, addr, Op::Set, &mine, Some("too early"))),
+        confirmed_entry(op_memo(
+            &root_sk,
+            addr,
+            Op::Config,
+            "open_namespaces",
+            Some("on"),
+        )),
+        // Dropped above, so its sequence was never spent.
+        confirmed_entry(op_memo(&w_sk, addr, Op::Set, &mine, Some("1"))),
+        confirmed_entry(op_memo_v(&w_sk, addr, Op::Set, &mine, Some("2"), 1)),
+        confirmed_entry(op_memo(&w_sk, addr, Op::Set, "plain", Some("x"))),
+        confirmed_entry(op_memo(&w_sk, addr, Op::Set, &theirs, Some("x"))),
+        // The owner keeps full control, moderation included.
+        confirmed_entry(op_memo_v(&root_sk, addr, Op::Del, &mine, None, 2)),
+        // A replay of the author's first write cannot bring the key back.
+        confirmed_entry(op_memo(&w_sk, addr, Op::Set, &mine, Some("1"))),
+    ];
+    let res = replay_audit(std::mem::take(&mut memos), addr, &root_pk);
+    let outcomes: Vec<_> = res.rows.iter().map(|r| r.outcome).collect();
+    let dropped = |r| RowOutcome::Dropped(r);
+    assert_eq!(
+        outcomes,
+        vec![
+            RowOutcome::Applied,
+            dropped(DropReason::NoWriteAuthority),
+            RowOutcome::Applied,
+            RowOutcome::Applied,
+            RowOutcome::Applied,
+            dropped(DropReason::OutsideOwnSection),
+            dropped(DropReason::OutsideOwnSection),
+            RowOutcome::Applied,
+            dropped(DropReason::StaleVersion),
+        ]
+    );
+    assert_eq!(res.state[&mine].confirmed, None);
+}
+
+#[test]
+fn open_write_must_pay_the_minimum_and_grant_holders_need_not() {
+    let (root_sk, root_pk) = keypair();
+    let (w_sk, w_pk) = keypair_from(0x61);
+    let (g_sk, g_pk) = keypair_from(0x62);
+    let addr = "zkv1test1";
+    let section = own_section(&pubkey_bech32(&w_pk));
+    let granted = pubkey_bech32(&g_pk);
+    let g_section = own_section(&granted);
+
+    let mut memos = configured(
+        &root_sk,
+        addr,
+        &[("open_namespaces", "on"), ("min_write_zat", "1000")],
+    );
+    memos.extend([
+        paying(
+            op_memo(&w_sk, addr, Op::Set, &format!("{section}a"), Some("1")),
+            999,
+        ),
+        paying(
+            op_memo(&w_sk, addr, Op::Set, &format!("{section}a"), Some("2")),
+            1000,
+        ),
+        // Every write pays, a delete included.
+        paying(
+            op_memo_v(&w_sk, addr, Op::Del, &format!("{section}a"), None, 1),
+            0,
+        ),
+        paying(op_memo(&root_sk, addr, Op::Set, "owner", Some("x")), 0),
+        paying(
+            op_memo(
+                &root_sk,
+                addr,
+                Op::WriterAdd,
+                &granted,
+                Some("CREATE,UPDATE names"),
+            ),
+            0,
+        ),
+        paying(op_memo(&g_sk, addr, Op::Set, "names/g", Some("x")), 0),
+        // A grant that does not cover the key leaves the open rule, price and
+        // all, as for anyone else.
+        paying(
+            op_memo(&g_sk, addr, Op::Set, &format!("{g_section}a"), Some("x")),
+            0,
+        ),
+        paying(
+            op_memo(&g_sk, addr, Op::Set, &format!("{g_section}a"), Some("x")),
+            1000,
+        ),
+    ]);
+    let res = replay_audit(memos, addr, &root_pk);
+    let outcomes: Vec<_> = res.rows[3..].iter().map(|r| r.outcome).collect();
+    let short = |paid| {
+        RowOutcome::Dropped(DropReason::Underpaid {
+            paid,
+            required: 1000,
+        })
+    };
+    assert_eq!(
+        outcomes,
+        vec![
+            short(999),
+            RowOutcome::Applied,
+            short(0),
+            RowOutcome::Applied,
+            RowOutcome::Applied,
+            RowOutcome::Applied,
+            short(0),
+            RowOutcome::Applied,
+        ]
+    );
+}
+
+#[test]
+fn a_minimum_payment_alone_opens_nothing() {
+    let (root_sk, root_pk) = keypair();
+    let (w_sk, w_pk) = keypair_from(0x61);
+    let addr = "zkv1test1";
+    let mut memos = configured(&root_sk, addr, &[("min_write_zat", "1000")]);
+    memos.push(paying(
+        op_memo(
+            &w_sk,
+            addr,
+            Op::Set,
+            &format!("{}a", own_section(&pubkey_bech32(&w_pk))),
+            Some("1"),
+        ),
+        5000,
+    ));
+    let res = replay_audit(memos, addr, &root_pk);
+    assert_eq!(
+        res.rows[2].outcome,
+        RowOutcome::Dropped(DropReason::NoWriteAuthority)
+    );
+}
+
+#[test]
+fn config_is_owner_only_and_cannot_be_replayed() {
+    let (root_sk, root_pk) = keypair();
+    let (w_sk, _) = keypair_from(0x61);
+    let addr = "zkv1test1";
+    let on = op_memo(&root_sk, addr, Op::Config, "open_namespaces", Some("on"));
+    let res = replay_audit(
+        vec![
+            confirmed_entry(init_memo(&root_sk, addr)),
+            confirmed_entry(op_memo(
+                &w_sk,
+                addr,
+                Op::Config,
+                "open_namespaces",
+                Some("on"),
+            )),
+            confirmed_entry(on.clone()),
+            confirmed_entry(op_memo_v(
+                &root_sk,
+                addr,
+                Op::Config,
+                "open_namespaces",
+                Some("off"),
+                1,
+            )),
+            // Anyone can re-broadcast the owner's old memo. It must not reopen
+            // the database.
+            confirmed_entry(on),
+            // Another setting counts separately.
+            confirmed_entry(op_memo(
+                &root_sk,
+                addr,
+                Op::Config,
+                "min_write_zat",
+                Some("7"),
+            )),
+        ],
+        addr,
+        &root_pk,
+    );
+    assert!(matches!(res.rows[1].outcome, RowOutcome::Dropped(_)));
+    assert_eq!(res.rows[3].outcome, RowOutcome::Applied);
+    assert_eq!(
+        res.rows[4].outcome,
+        RowOutcome::Dropped(DropReason::StaleVersion)
+    );
+    assert_eq!(
+        res.config.entries().collect::<Vec<_>>(),
+        vec![("min_write_zat", "7")]
+    );
+}
+
+#[test]
+fn unconfirmed_config_and_config_after_finalize_change_nothing() {
+    let (sk, pk) = keypair();
+    let addr = "zkv1test1";
+    let on = op_memo(&sk, addr, Op::Config, "open_namespaces", Some("on"));
+    let pending = replay(
+        vec![
+            (init_memo(&sk, addr), WriteStatus::Confirmed),
+            (
+                on.clone(),
+                WriteStatus::Confirming {
+                    done: 0,
+                    required: 3,
+                },
+            ),
+        ],
+        addr,
+        &pk,
+        false,
+    )
+    .unwrap();
+    assert_eq!(pending.config, ConfigState::default());
+
+    let sealed = replay_confirmed(
+        addr,
+        &pk,
+        vec![
+            init_memo(&sk, addr),
+            op_memo(&sk, addr, Op::Finalize, "", None),
+            on,
+        ],
+    );
+    assert!(sealed.finalized);
+    assert_eq!(sealed.config, ConfigState::default());
+}
+
+#[test]
+fn unknown_settings_are_kept_reported_and_undone_by_off() {
+    let (sk, pk) = keypair();
+    let addr = "zkv1test1";
+    let mut memos = vec![
+        init_memo(&sk, addr),
+        op_memo(&sk, addr, Op::Config, "offchain", Some("on")),
+        op_memo(&sk, addr, Op::Config, "open_namespaces", Some("maybe")),
+    ];
+    let res = replay_confirmed(addr, &pk, memos.clone());
+    assert_eq!(
+        res.config.unsupported(),
+        vec!["offchain on".to_owned(), "open_namespaces maybe".to_owned()]
+    );
+    assert!(!res.config.open_namespaces());
+
+    memos.extend([
+        op_memo_v(&sk, addr, Op::Config, "offchain", Some("off"), 1),
+        op_memo_v(&sk, addr, Op::Config, "open_namespaces", Some("on"), 1),
+    ]);
+    let res = replay_confirmed(addr, &pk, memos);
+    assert!(res.config.unsupported().is_empty());
+    assert!(res.config.open_namespaces());
+}
+
+#[test]
+fn verify_memo_reports_the_payment_an_open_write_needs() {
+    let (sk, pk) = keypair();
+    let (w_sk, w_pk) = keypair_from(0x61);
+    let addr = "zkv1test1";
+    let root = pubkey_bech32(&pk);
+    let state = replay_confirmed(
+        addr,
+        &pk,
+        vec![
+            init_memo(&sk, addr),
+            op_memo(&sk, addr, Op::Config, "open_namespaces", Some("on")),
+            op_memo(&sk, addr, Op::Config, "min_write_zat", Some("1000")),
+        ],
+    );
+    let key = format!("{}a", own_section(&pubkey_bech32(&w_pk)));
+    let v = verify_memo(
+        &op_memo(&w_sk, addr, Op::Set, &key, Some("1")),
+        addr,
+        &root,
+        &state,
+    )
+    .unwrap();
+    assert_eq!(v.outcome, Some(RowOutcome::Applied));
+    assert_eq!(v.required_zat, 1000);
+    let v = verify_memo(
+        &op_memo(&sk, addr, Op::Set, &key, Some("1")),
+        addr,
+        &root,
+        &state,
+    )
+    .unwrap();
+    assert_eq!(v.required_zat, 0, "owners write for free");
 }

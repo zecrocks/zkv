@@ -52,6 +52,7 @@ impl From<ZkvError> for CmdError {
             Unauthorized(_) => "unauthorized",
             InsufficientFunds { .. } => "insufficient_funds",
             ClientUpgradeRequired { .. } => "client_upgrade_required",
+            UnsupportedConfig { .. } => "unsupported_config",
             Other(_) => "error",
         };
         let (available, required, pending) = match &e {

@@ -14,7 +14,7 @@ use crate::{
     data::{db_dir, get_db_paths, init_dbs, open_wallet_db, Network},
     internal::{
         protocol::{encode_zkv_addr, zkv_verifying_pubkey, InitState},
-        state::{load_state, INIT_CONFIRMATIONS},
+        state::{load_state_for, INIT_CONFIRMATIONS},
         sync::read_sync_with_status,
         write::{broadcast_init, prepare_init},
     },
@@ -243,7 +243,7 @@ impl Command {
             let engine = crate::engine::Engine::open(name, &connection)?;
             read_sync_with_status(&engine, name, &connection, cfg.network, None).await?;
         }
-        let result = load_state(name, INIT_CONFIRMATIONS, false)?;
+        let result = load_state_for(name, INIT_CONFIRMATIONS, false, &[])?;
         if let Some(warning) = result.version.upgrade_warning() {
             eprintln!("warning: {warning}");
         }
@@ -535,7 +535,7 @@ async fn poll_for_init(
 
         engine.sync_to_tip(None).await?;
 
-        let result = load_state(db_name, INIT_CONFIRMATIONS, false)?;
+        let result = load_state_for(db_name, INIT_CONFIRMATIONS, false, &[])?;
         match result.init {
             InitState::Initialized => {
                 eprintln!();

@@ -31,18 +31,22 @@
 //!     database writes with `--as` (its key, its funds), is attributed in
 //!     history, and is refused out of scope and after revocation. A re-grant
 //!     with `--prefix` lets it write under that prefix and nowhere else.
-//!  6. watch-only replica from the address alone reads the same state; a
+//!  6. open writes: `admin config` opens the database at a price, the second
+//!     database writes under its own `~<zkvid>/` section and pays it, a write
+//!     elsewhere is refused, and a memo relayed from another wallet counts only
+//!     once its output carries the full price.
+//!  7. watch-only replica from the address alone reads the same state; a
 //!     duplicate import is refused.
-//!  7. shallow (db-less) read of the same key from the bare address.
-//!  8. batch write: several ops in ONE transaction (one txid, one fee), with
+//!  8. shallow (db-less) read of the same key from the bare address.
+//!  9. batch write: several ops in ONE transaction (one txid, one fee), with
 //!     two writes to the same key taking consecutive replay versions. Needs
 //!     `ZKV_BATCH_BIN`; skipped without it.
-//!  9. `sync --rebuild`: refused on a member of the shared scan, which has no
+//! 10. `sync --rebuild`: refused on a member of the shared scan, which has no
 //!     files of its own to wipe, and exercised on an admin and on a
 //!     `--standalone` watch database, where the cache is wiped (proved with a
 //!     canary in the block cache), the wallet is re-created and re-migrated
 //!     under `zec/lrz/`, and every read comes back identical.
-//! 10. `remove` deletes the whole database directory, seed included, on a
+//! 11. `remove` deletes the whole database directory, seed included, on a
 //!     database in the post-sync (nested) layout. Last, since it destroys the
 //!     database the phases above build.
 //!
@@ -61,6 +65,9 @@ const FUND_ZATOSHIS: u64 = 10_000_000;
 /// `--confirmations 1` reads, 3 make the change note spendable again for the
 /// *next* write (trusted change confirms at 3), 1 spare for tip skew.
 const CONFIRM_BLOCKS: u32 = 5;
+
+/// The price of an open write in the open-writes phase.
+const MIN_WRITE_ZATOSHIS: u64 = 20_000;
 
 const DB: &str = "db";
 const READER: &str = "reader";
@@ -434,7 +441,101 @@ async fn regtest_kv_lifecycle() {
         outside.stderr
     );
 
-    // ---- Phase 6: watch-only replica from the address alone ------------------------
+    // ---- Phase 6: open writes and the minimum payment --------------------------------
+    // The owner opens the database and sets a price. The delegate's grant covers
+    // only `names/delegate`, so under its own section it is a member of the
+    // public like any other key.
+    let own_key = format!("~{delegate_key}/bio");
+    let closed = zkv
+        .run_online(Some(DB), &["set", &own_key, "early", "--as", DELEGATE])
+        .expect("spawn a write to a closed database");
+    assert!(
+        !closed.status_ok && closed.stderr.contains("not authorized"),
+        "open writes must be off by default, got ok={} stderr:\n{}",
+        closed.status_ok,
+        closed.stderr
+    );
+    let price = MIN_WRITE_ZATOSHIS.to_string();
+    for (setting, value) in [("open_namespaces", "on"), ("min_write_zat", price.as_str())] {
+        zkv.ok_online(Some(DB), &["admin", "config", setting, value])
+            .expect("admin config");
+        zebrad.generate_blocks(CONFIRM_BLOCKS).await.expect("mine");
+        wait_for(
+            || {
+                let shown = zkv.ok_online(
+                    Some(DB),
+                    &["admin", "config", setting, "--confirmations", "1"],
+                )?;
+                Ok(shown.trim() == value)
+            },
+            &format!("{setting} {value} in force"),
+        )
+        .await;
+    }
+    // The write path pays the price itself, to the database's own address.
+    let paid_txid = zkv
+        .ok_online(Some(DB), &["set", &own_key, "hello", "--as", DELEGATE])
+        .expect("open write")
+        .trim()
+        .to_owned();
+    zebrad.generate_blocks(CONFIRM_BLOCKS).await.expect("mine");
+    wait_for_value(&zkv, DB, &own_key, Some("hello")).await;
+    let history = zkv.history_json(DB, 1).expect("history after open write");
+    let open_write = history["entries"]
+        .as_array()
+        .expect("history entries")
+        .iter()
+        .find(|e| e["txid"] == paid_txid.as_str())
+        .expect("the open write in history")
+        .clone();
+    assert_eq!(open_write["signer"], delegate_key.as_str(), "{open_write}");
+    assert_eq!(open_write["verified"].as_bool(), Some(true), "{open_write}");
+    let elsewhere = zkv
+        .run_online(Some(DB), &["set", "greeting", "mine now", "--as", DELEGATE])
+        .expect("spawn an open write outside the section");
+    // (This signer also holds a grant, so the refusal is about its limits.)
+    assert!(
+        !elsewhere.status_ok && elsewhere.stderr.contains("not authorized"),
+        "an open write outside the signer's section must be refused, got ok={} stderr:\n{}",
+        elsewhere.status_ok,
+        elsewhere.stderr
+    );
+    // Relayed from another wallet, the memo is judged on what its output paid.
+    // One zatoshi short, readers ignore it; the same memo then counts at the
+    // full price, because an ignored write does not use up its sequence.
+    let relayed_key = format!("~{delegate_key}/relayed");
+    let memo = zkv
+        .ok_local(
+            Some(DB),
+            &[
+                "admin",
+                "sign",
+                "--as",
+                DELEGATE,
+                "set",
+                &relayed_key,
+                "via funder",
+            ],
+        )
+        .expect("sign an open write");
+    let memo = memo.trim();
+    stack
+        .fund_with_memo(&funding_ua, MIN_WRITE_ZATOSHIS - 1, Some(memo))
+        .await
+        .expect("relay the underpaid memo");
+    zkv.ok_online(Some(DB), &["sync"]).expect("sync");
+    assert_eq!(
+        zkv.get(DB, &relayed_key, 1).expect("get underpaid key"),
+        None,
+        "an underpaid open write must not count"
+    );
+    stack
+        .fund_with_memo(&funding_ua, MIN_WRITE_ZATOSHIS, Some(memo))
+        .await
+        .expect("relay the fully paid memo");
+    wait_for_value(&zkv, DB, &relayed_key, Some("via funder")).await;
+
+    // ---- Phase 7: watch-only replica from the address alone ------------------------
     // A separate zkv home plays the independent reader: it holds no seed and
     // knows nothing but the zkvregtest1... address string. (In the writer's
     // own home the import is refused by the duplicate-identity guard, since
@@ -443,6 +544,13 @@ async fn regtest_kv_lifecycle() {
     let reader_zkv = Zkv::new(lwd.grpc_port).expect("set up reader zkv home");
     reader_zkv.watch(&zkv_addr, READER).expect("watch import");
     wait_for_value(&reader_zkv, READER, "greeting", Some("world")).await;
+    // Open writes and their payments are judged from the chain alone.
+    assert_eq!(
+        reader_zkv
+            .get(READER, &relayed_key, 1)
+            .expect("reader get open write"),
+        Some("via funder".to_owned())
+    );
     assert_eq!(
         reader_zkv.get(READER, "temp", 1).expect("reader get temp"),
         None,
@@ -463,7 +571,7 @@ async fn regtest_kv_lifecycle() {
         );
     }
 
-    // ---- Phase 7: shallow (db-less) read --------------------------------------------
+    // ---- Phase 8: shallow (db-less) read --------------------------------------------
     let tip = zebrad.tip_height().await.expect("tip height") as u32;
     let value = zkv
         .shallow_get(&zkv_addr, "greeting", tip)
@@ -473,7 +581,7 @@ async fn regtest_kv_lifecycle() {
         "shallow read from the bare address must agree with the full replay"
     );
 
-    // ---- Phase 8: batch writes (one transaction, many memos) ---------------------------
+    // ---- Phase 9: batch writes (one transaction, many memos) ---------------------------
     // `Database::write_many` packs an op per output into ONE transaction: one
     // fee, one txid. Nothing in the CLI or GUI surfaces it, so the coverage
     // runs the `batch_write` example as a subprocess. Skipped, not failed, when
@@ -542,7 +650,7 @@ async fn regtest_kv_lifecycle() {
         );
     }
 
-    // ---- Phase 9: sync --rebuild ------------------------------------------------------
+    // ---- Phase 10: sync --rebuild ------------------------------------------------------
     // The wipe-and-rebootstrap path lost its automatic trigger when the scan
     // moved into the node, so it is now an explicit escape hatch: the thing a
     // user runs when a database will not sync. Its layout handling is
@@ -584,7 +692,7 @@ async fn regtest_kv_lifecycle() {
     wait_for_value(&solo_zkv, READER, "greeting", Some("world")).await;
     rebuild_and_compare(&solo_zkv, READER, false).await;
 
-    // ---- Phase 10: remove destroys the whole database ---------------------------------
+    // ---- Phase 11: remove destroys the whole database ---------------------------------
     // Last, because it deletes the database every phase above needed.
     //
     // `zkv remove` warns that it destroys the seed, so "the directory is gone"

@@ -6,6 +6,7 @@ use crate::{
     commands::connection_args::ConnectionCliArgs,
     data::resolve_db,
     db::{Database, RevokedRole},
+    internal::state::load_state_for,
 };
 
 /// `zkv roles [owner|writer] …`: inspect and manage the authorization registry.
@@ -69,7 +70,10 @@ impl ListArgs {
         // Gate the listing if the database requires a newer client (blockread),
         // and surface any upgrade warning. A cheap extra replay; `roles` isn't
         // a hot path.
-        crate::commands::gate_read(&database.version(self.confirmations)?, &name)?;
+        crate::commands::gate_read(
+            &load_state_for(&name, self.confirmations, false, &[])?,
+            &name,
+        )?;
 
         let auth = database.roles(self.confirmations)?;
         let revoked = database.revoked_roles(self.confirmations)?;

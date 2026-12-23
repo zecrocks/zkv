@@ -23,6 +23,10 @@ pub struct ReplayResult {
     /// [`VersionState::default`] (= [`GENESIS_DB_VERSION`], no blocks) until an
     /// owner broadcasts a `VERSION` memo.
     pub version: VersionState,
+    /// The database's settings, projected from confirmed `CONFIG` memos. Check
+    /// [`ConfigState::unsupported`] before trusting `state`: a setting this
+    /// build does not know may change which writes count.
+    pub config: ConfigState,
     /// Per-key replay-protection version: the count of honored data writes
     /// (`SET`/`SETL`/`DEL`) to each key so far. Folded into the signing domain
     /// (see [`signing_domain`]). A key keeps its version through a `DEL`
@@ -30,10 +34,27 @@ pub struct ReplayResult {
     /// non-zero entries are tracked; an absent key reads as version 0.
     pub kv_versions: BTreeMap<String, u64>,
     /// Per-target replay-protection version for management ops: the count of
-    /// honored `OWNER*`/`WRITER*` ops against each target pubkey. Keyed by the
-    /// canonical `zkvid1…` target. Survives revocation (tombstone) so a replayed
+    /// honored `OWNER*`/`WRITER*` ops against each target pubkey, and of `CONFIG`
+    /// ops per setting. Keyed by the canonical `zkvid1…` target, or by
+    /// `config:<setting>`. Survives revocation (tombstone) so a replayed
     /// `OWNERDEL`/`WRITERDEL` cannot re-fire after a re-grant.
     pub target_versions: BTreeMap<String, u64>,
+}
+
+impl Default for ReplayResult {
+    /// The state of a database no memo has been replayed into yet.
+    fn default() -> Self {
+        ReplayResult {
+            init: InitState::Uninitialized,
+            state: BTreeMap::new(),
+            auth: AuthRegistry::default(),
+            finalized: false,
+            version: VersionState::default(),
+            config: ConfigState::default(),
+            kv_versions: BTreeMap::new(),
+            target_versions: BTreeMap::new(),
+        }
+    }
 }
 
 /// Status of a single historical write at query time.
@@ -195,15 +216,17 @@ pub fn history_entry_from_memo(
 }
 
 /// Build a [`HistoryEntry`] from a live-tail memo while folding it into an
-/// evolving `(init, auth, state)`, so the per-entry signer is attributed and
+/// evolving [`ReplayResult`], so the per-entry signer is attributed and
 /// `verified` reflects real authorization in a multi-signer database.
 ///
 /// This shares the classifier (`classify_in_memory`) and the fold
 /// (`apply_in_memory`) with [`replay_with_seed`], so history attribution
 /// cannot drift from what readers actually apply. The caller must invoke it
-/// over the live tail in **chain order** (oldest first), seeding `init`/`auth`/
-/// `state` from the snapshot, exactly as replay does; management ops in the
+/// over the live tail in **chain order** (oldest first), seeding `acc` from the
+/// snapshot, exactly as replay does; management ops in the
 /// tail mutate the registry here even though they emit no history entry.
+///
+/// `paid` is the value of the output that carried the memo, in zatoshi.
 ///
 /// Returns `None` for a non-zkv memo, and for management ops (OWNER*/WRITER*),
 /// which fold above but are not part of the key/value write log. SET, SETL,
@@ -222,53 +245,23 @@ pub fn history_entry_folding(
     timestamp: Option<u32>,
     txid: String,
     output_index: u32,
+    paid: u64,
     hist_status: HistoryStatus,
     write_status: &WriteStatus,
-    init: &mut InitState,
-    auth: &mut AuthRegistry,
-    finalized: &mut bool,
-    state: &mut BTreeMap<String, KeyState>,
-    kv_versions: &mut BTreeMap<String, u64>,
-    target_versions: &mut BTreeMap<String, u64>,
+    acc: &mut ReplayResult,
 ) -> Option<HistoryEntry> {
-    let c = {
-        // Immutable view for classification; its borrows end at the block so the
-        // fold below can take the same fields by `&mut`.
-        let view = ReplayView {
-            receiver,
-            root_hex,
-            init: &*init,
-            auth: &*auth,
-            finalized: *finalized,
-            state: &*state,
-            kv_versions: &*kv_versions,
-            target_versions: &*target_versions,
-        };
-        classify_in_memory(text, write_status, &view)
-    }?;
+    let c = classify_in_memory(
+        text,
+        paid,
+        write_status,
+        &ReplayView::of(receiver, root_hex, acc),
+    )?;
     let signature = c.sig_hex.clone();
     let signer = c.signer_hex.clone();
     // Fold forward so subsequent rows authorize against the evolving registry /
-    // key-existence / finalized latch / versions, including management ops and
-    // FINALIZE, which never emit an entry. The history view doesn't track the
-    // protocol epoch (version gating is a client-capability check, not a
-    // write-authorization input, and VERSION ops emit no history entry), so any
-    // VERSION op folds into a throwaway state.
-    let mut version = VersionState::default();
-    let outcome = apply_in_memory(
-        &c,
-        write_status,
-        &txid,
-        timestamp,
-        root_hex,
-        state,
-        init,
-        auth,
-        finalized,
-        &mut version,
-        kv_versions,
-        target_versions,
-    );
+    // settings / key-existence / finalized latch / versions, including the ops
+    // that never emit an entry.
+    let outcome = apply_in_memory(&c, write_status, &txid, timestamp, root_hex, acc);
     let op = c.op?;
     if !matches!(op, Op::Init | Op::Set | Op::SetL | Op::Del) {
         return None; // management op: folded above, not a write-log entry
@@ -360,6 +353,9 @@ pub struct ReplayEntry {
     /// Block timestamp (unix seconds), if mined. Threaded so the reducer can
     /// record each key's last-update time. Tests' tuple shims default `None`.
     pub block_time: Option<u32>,
+    /// Value (zatoshi) of the output that carried the memo, which an open write
+    /// is judged on. The tuple shims default to 0.
+    pub paid: u64,
 }
 
 impl From<(String, WriteStatus)> for ReplayEntry {
@@ -369,6 +365,7 @@ impl From<(String, WriteStatus)> for ReplayEntry {
             status,
             txid: String::new(),
             block_time: None,
+            paid: 0,
         }
     }
 }
@@ -380,6 +377,7 @@ impl From<(String, WriteStatus, String)> for ReplayEntry {
             status,
             txid,
             block_time: None,
+            paid: 0,
         }
     }
 }
@@ -391,6 +389,7 @@ impl From<(String, WriteStatus, String, Option<u32>)> for ReplayEntry {
             status,
             txid,
             block_time,
+            paid: 0,
         }
     }
 }
@@ -453,7 +452,10 @@ where
 ///   gates `CREATE` (set a key with no confirmed value), `UPDATE` (set a key
 ///   that already has one), and `DESTROY` (`DEL`). Out-of-scope writes are
 ///   dropped.
-/// - Anyone else: dropped.
+/// - **Anyone**, in a database whose owner set `CONFIG open_namespaces on`:
+///   keys under their own `~<zkvid>/` section, provided the memo's output pays
+///   at least `min_write_zat`.
+/// - Everything else: dropped.
 ///
 /// Only `Confirmed` management ops mutate the registry; a pending grant does
 /// not yet confer authority. Authorization for data ops is always evaluated
@@ -484,46 +486,15 @@ where
     I: IntoIterator<Item = T>,
     T: Into<ReplayEntry>,
 {
-    let (
-        mut state,
-        mut init,
-        mut auth,
-        mut finalized,
-        mut version,
-        mut kv_versions,
-        mut target_versions,
-    ) = match seed {
-        Some(s) => {
-            // The persisted snapshot only carries confirmed values. Pending
-            // queues from a prior query are stale; the live tail will
-            // rebuild them from the current mempool / unconfirmed set. The
-            // version maps, by contrast, are confirmed projections and seed
-            // the live tail directly (a tombstone version has no `state`
-            // entry, so it rides only on `kv_versions`).
-            let mut state = s.state;
-            for ks in state.values_mut() {
-                ks.pending.clear();
-            }
-            (
-                state,
-                s.init,
-                s.auth,
-                s.finalized,
-                s.version,
-                s.kv_versions,
-                s.target_versions,
-            )
-        }
-        None => (
-            BTreeMap::new(),
-            InitState::Uninitialized,
-            AuthRegistry::default(),
-            false,
-            VersionState::default(),
-            BTreeMap::new(),
-            BTreeMap::new(),
-        ),
-    };
+    let mut acc = seed.unwrap_or_default();
+    // The persisted snapshot only carries confirmed values. Pending queues from
+    // a prior query are stale; the live tail will rebuild them from the current
+    // mempool / unconfirmed set. The version maps, by contrast, are confirmed
+    // projections and seed the live tail directly (a tombstone version has no
+    // `state` entry, so it rides only on `kv_versions`).
+    for ks in acc.state.values_mut() {
+        ks.pending.clear();
+    }
     let root_hex = pubkey_bech32(pk);
 
     for entry in entries {
@@ -532,18 +503,10 @@ where
             status,
             txid,
             block_time,
+            paid,
         } = entry.into();
-        let view = ReplayView {
-            receiver,
-            root_hex: &root_hex,
-            init: &init,
-            auth: &auth,
-            finalized,
-            state: &state,
-            kv_versions: &kv_versions,
-            target_versions: &target_versions,
-        };
-        let Some(c) = classify_in_memory(&text, &status, &view) else {
+        let view = ReplayView::of(receiver, &root_hex, &acc);
+        let Some(c) = classify_in_memory(&text, paid, &status, &view) else {
             // Not a zkv memo at all. Strict callers still treat this as a hard
             // error (preserving prior behavior); otherwise it's foreign traffic.
             if strict {
@@ -570,40 +533,19 @@ where
                 _ => {}
             }
         }
-        let outcome = apply_in_memory(
-            &c,
-            &status,
-            &txid,
-            block_time,
-            &root_hex,
-            &mut state,
-            &mut init,
-            &mut auth,
-            &mut finalized,
-            &mut version,
-            &mut kv_versions,
-            &mut target_versions,
-        );
+        let outcome = apply_in_memory(&c, &status, &txid, block_time, &root_hex, &mut acc);
         if let RowOutcome::Dropped(reason) = outcome {
             tracing::debug!(%reason, "zkv replay dropped memo");
         }
     }
-    state.retain(|_, ks| {
+    acc.state.retain(|_, ks| {
         ks.confirmed.is_some()
             || ks
                 .pending
                 .iter()
                 .any(|op| matches!(op, PendingOp::Set { .. }))
     });
-    Ok(ReplayResult {
-        init,
-        state,
-        auth,
-        finalized,
-        version,
-        kv_versions,
-        target_versions,
-    })
+    Ok(acc)
 }
 
 /// What replay did with a single memo row.
@@ -647,28 +589,28 @@ pub struct Classified {
 struct ReplayView<'a> {
     receiver: &'a str,
     root_hex: &'a str,
-    init: &'a InitState,
-    auth: &'a AuthRegistry,
-    finalized: bool,
-    state: &'a BTreeMap<String, KeyState>,
-    kv_versions: &'a BTreeMap<String, u64>,
-    target_versions: &'a BTreeMap<String, u64>,
+    replayed: &'a ReplayResult,
 }
 
 impl<'a> ReplayView<'a> {
-    /// A view over a finished [`ReplayResult`] (the `verify_memo` path).
-    fn of(receiver: &'a str, root_hex: &'a str, r: &'a ReplayResult) -> Self {
+    fn of(receiver: &'a str, root_hex: &'a str, replayed: &'a ReplayResult) -> Self {
         Self {
             receiver,
             root_hex,
-            init: &r.init,
-            auth: &r.auth,
-            finalized: r.finalized,
-            state: &r.state,
-            kv_versions: &r.kv_versions,
-            target_versions: &r.target_versions,
+            replayed,
         }
     }
+}
+
+/// The confirmed, database-wide facts [`decide`] judges a command against.
+#[derive(Clone, Copy)]
+pub struct Gate<'a> {
+    /// The root (UFVK-derived) signer, canonical `zkvid1…`.
+    pub root_hex: &'a str,
+    pub init: &'a InitState,
+    pub auth: &'a AuthRegistry,
+    pub config: &'a ConfigState,
+    pub finalized: bool,
 }
 
 /// The pure authorization + lifecycle decision for one parsed, signer-recovered
@@ -682,28 +624,30 @@ impl<'a> ReplayView<'a> {
 /// snapshot path's lookup is a fallible SQLite query the caller runs and
 /// `?`-propagates before calling in.
 ///
+/// `paid` is the value (zatoshi) of the output that carried the memo. Only a
+/// write that relies on `open_namespaces` is judged on it.
+///
 /// Management ops that pass the init + owner gates are reported `Applied`; the
 /// *semantic* sub-failures (last-owner protection, writer-targets-owner, bad
 /// target/scope) are surfaced later by [`AuthRegistry::apply_management`]'s
 /// return value, because they cannot be decided without consulting the registry
 /// mutation. The resulting registry state is identical either way.
-// A pure, store-agnostic decision over genuinely distinct inputs: the per-row
-// op / key / signer / status, and the {root, init, auth, finalized} gate.
-// `key_exists` stays a plain bool precisely so the in-memory and SQL callers
-// each supply it from their own store; a struct would not remove the per-row
-// args. This is the single shared gate, so it deliberately stays a free fn.
-#[allow(clippy::too_many_arguments)]
 pub fn decide(
     op: Op,
     key: &str,
     signer_hex: &str,
-    root_hex: &str,
     status: &WriteStatus,
-    init: &InitState,
-    auth: &AuthRegistry,
-    finalized: bool,
+    gate: Gate<'_>,
     key_exists: bool,
+    paid: u64,
 ) -> RowOutcome {
+    let Gate {
+        root_hex,
+        init,
+        auth,
+        config,
+        finalized,
+    } = gate;
     let applied_or_pending = match status {
         WriteStatus::Confirmed => RowOutcome::Applied,
         WriteStatus::Confirming { .. } => RowOutcome::Pending,
@@ -735,14 +679,15 @@ pub fn decide(
             let _ = key; // the embedded echo is not authorization input
             applied_or_pending
         }
-        // Owner-only ops: the registry-management ops plus FINALIZE and VERSION.
-        // They share the init + owner gate; their distinct effects (registry
-        // mutation, the finalized latch, or the VERSION transition) are applied
-        // and may refine to Dropped later.
+        // Owner-only ops: the registry-management ops plus CONFIG, FINALIZE and
+        // VERSION. They share the init + owner gate; their distinct effects
+        // (registry mutation, the settings, the finalized latch, or the VERSION
+        // transition) are applied and may refine to Dropped later.
         Op::OwnerAdd
         | Op::OwnerDel
         | Op::WriterAdd
         | Op::WriterDel
+        | Op::Config
         | Op::Finalize
         | Op::Version => {
             if !init.is_initialized() {
@@ -763,17 +708,25 @@ pub fn decide(
                 key,
                 key_exists,
             };
-            if let Err(reason) = auth.authorize(&write) {
-                return RowOutcome::Dropped(reason);
+            match auth.authorize(&write, config) {
+                Ok(required) if paid < required => {
+                    RowOutcome::Dropped(DropReason::Underpaid { paid, required })
+                }
+                Ok(_) => applied_or_pending,
+                Err(reason) => RowOutcome::Dropped(reason),
             }
-            applied_or_pending
         }
     }
 }
 
 /// Parse, recover the signer, and [`decide`] for one entry against an in-memory
 /// state map. Returns `None` for a non-zkv memo (foreign traffic, not a row).
-fn classify_in_memory(text: &str, status: &WriteStatus, view: &ReplayView) -> Option<Classified> {
+fn classify_in_memory(
+    text: &str,
+    paid: u64,
+    status: &WriteStatus,
+    view: &ReplayView,
+) -> Option<Classified> {
     let cmd = match parse_text_memo_detailed(text) {
         Ok(cmd) => cmd,
         Err(MemoReject::NotZkv) => return None,
@@ -800,7 +753,7 @@ fn classify_in_memory(text: &str, status: &WriteStatus, view: &ReplayView) -> Op
             })
         }
     };
-    let (signer_hex, outcome) = classify_parsed(&cmd, status, view);
+    let (signer_hex, outcome) = classify_parsed(&cmd, paid, status, view);
     Some(Classified {
         op: Some(cmd.op),
         key: Some(cmd.key),
@@ -823,6 +776,7 @@ fn classify_in_memory(text: &str, status: &WriteStatus, view: &ReplayView) -> Op
 /// ordering logic.
 fn classify_parsed(
     cmd: &ZkvCommand,
+    paid: u64,
     status: &WriteStatus,
     view: &ReplayView,
 ) -> (Option<String>, RowOutcome) {
@@ -845,8 +799,8 @@ fn classify_parsed(
         cmd.op,
         &cmd.key,
         cmd.seq,
-        view.kv_versions,
-        view.target_versions,
+        &view.replayed.kv_versions,
+        &view.replayed.target_versions,
     ) {
         return (
             Some(signer_hex),
@@ -854,6 +808,7 @@ fn classify_parsed(
         );
     }
     let key_exists = view
+        .replayed
         .state
         .get(&cmd.key)
         .is_some_and(|ks| ks.confirmed.is_some());
@@ -861,12 +816,16 @@ fn classify_parsed(
         cmd.op,
         &cmd.key,
         &signer_hex,
-        view.root_hex,
         status,
-        view.init,
-        view.auth,
-        view.finalized,
+        Gate {
+            root_hex: view.root_hex,
+            init: &view.replayed.init,
+            auth: &view.replayed.auth,
+            config: &view.replayed.config,
+            finalized: view.replayed.finalized,
+        },
         key_exists,
+        paid,
     );
     (Some(signer_hex), outcome)
 }
@@ -916,6 +875,11 @@ pub struct MemoVerification {
     /// finalized database, …). `None` for signature-only verification, which by
     /// design checks neither authorization nor ordering.
     pub outcome: Option<RowOutcome>,
+    /// What the output carrying this memo has to pay (zatoshi) for the verdict
+    /// in `outcome` to hold: non-zero only for an open write in a database that
+    /// sets `min_write_zat`. A memo's text does not say what its output paid,
+    /// so the verdict assumes enough and leaves this for the caller to check.
+    pub required_zat: u64,
 }
 
 impl MemoVerification {
@@ -924,6 +888,7 @@ impl MemoVerification {
         root_hex: &str,
         signer: Option<String>,
         outcome: Option<RowOutcome>,
+        required_zat: u64,
     ) -> Self {
         let is_root = signer.as_ref().map(|s| s == root_hex);
         Self {
@@ -936,6 +901,7 @@ impl MemoVerification {
             signer,
             is_root,
             outcome,
+            required_zat,
         }
     }
 }
@@ -960,7 +926,9 @@ pub fn verify_signature(
 ) -> Result<MemoVerification, MemoReject> {
     let cmd = parse_text_memo_detailed(text)?;
     let signer = recover_memo_signer(&cmd, receiver).map(|pk| pubkey_bech32(&pk));
-    Ok(MemoVerification::from_command(cmd, root_hex, signer, None))
+    Ok(MemoVerification::from_command(
+        cmd, root_hex, signer, None, 0,
+    ))
 }
 
 /// Fully verify a raw zkv memo against a database's replayed `state`:
@@ -980,12 +948,33 @@ pub fn verify_memo(
 ) -> Result<MemoVerification, MemoReject> {
     let cmd = parse_text_memo_detailed(text)?;
     let view = ReplayView::of(receiver, root_hex, state);
-    let (signer, outcome) = classify_parsed(&cmd, &WriteStatus::Confirmed, &view);
+    // The text alone cannot say what the output paid, so judge everything else
+    // and report the payment the write would need.
+    let (signer, outcome) = classify_parsed(&cmd, u64::MAX, &WriteStatus::Confirmed, &view);
+    let required_zat = match (&signer, outcome) {
+        (Some(signer), RowOutcome::Applied) if cmd.op.is_data() => state
+            .auth
+            .authorize(
+                &DataWrite {
+                    signer,
+                    op: cmd.op,
+                    key: &cmd.key,
+                    key_exists: state
+                        .state
+                        .get(&cmd.key)
+                        .is_some_and(|ks| ks.confirmed.is_some()),
+                },
+                &state.config,
+            )
+            .unwrap_or(0),
+        _ => 0,
+    };
     Ok(MemoVerification::from_command(
         cmd,
         root_hex,
         signer,
         Some(outcome),
+        required_zat,
     ))
 }
 
@@ -993,8 +982,14 @@ pub fn verify_memo(
 /// accepted window `current ..= current + VERSION_WINDOW` (with `current` the
 /// entity's high-water, 0 if absent)? Non-versioned ops (INIT/VERSION/FINALIZE)
 /// are always in window. The single source of truth for replay protection,
-/// shared by the in-memory replay ([`classify_parsed`]) and the snapshot promote
-/// (`apply_row`) so the two can't drift. See [`VERSION_WINDOW`] / [`bump_hw`].
+/// shared by the in-memory replay ([`seq_in_window`]) and the snapshot promote
+/// (`apply_row`) so the two can't drift. See [`VERSION_WINDOW`] / [`next_hw`].
+pub(crate) fn seq_ok(op: Op, seq: u64, current: u64) -> bool {
+    !op.is_versioned() || (seq >= current && seq <= current.saturating_add(VERSION_WINDOW))
+}
+
+/// [`seq_ok`] over the in-memory counters: per-key for the data ops, per-target
+/// (or per-setting, see [`management_counter`]) for the management ops.
 pub(crate) fn seq_in_window(
     op: Op,
     key: &str,
@@ -1002,51 +997,51 @@ pub(crate) fn seq_in_window(
     kv_versions: &BTreeMap<String, u64>,
     target_versions: &BTreeMap<String, u64>,
 ) -> bool {
-    if !op.is_versioned() {
-        return true;
-    }
     let current = if op.is_data() {
         kv_versions.get(key)
     } else {
-        target_versions.get(key)
-    }
-    .copied()
-    .unwrap_or(0);
-    seq >= current && seq <= current.saturating_add(VERSION_WINDOW)
+        target_versions.get(&management_counter(op, key))
+    };
+    seq_ok(op, seq, current.copied().unwrap_or(0))
 }
 
-/// Advance an entity's high-water sequence to at least `seq + 1`, the next
-/// expected lower bound for the version-CAS window. Monotonic: it never moves
-/// backward, so an out-of-order tail row can't lower the bound. Shared by every
-/// honored-write site so the in-memory replay and the snapshot stay in lockstep.
-pub(crate) fn bump_hw(map: &mut BTreeMap<String, u64>, key: String, seq: u64) {
+/// The entity's high-water after honoring sequence `seq`: the next expected
+/// lower bound for the version-CAS window. Never moves backward, so an
+/// out-of-order row can't lower the bound. Shared by every honored-write site
+/// so the in-memory replay and the snapshot stay in lockstep.
+pub(crate) fn next_hw(current: u64, seq: u64) -> u64 {
+    current.max(seq.saturating_add(1))
+}
+
+/// [`next_hw`] applied to an in-memory counter.
+fn bump_hw(map: &mut BTreeMap<String, u64>, key: String, seq: u64) {
     let e = map.entry(key).or_insert(0);
-    *e = (*e).max(seq + 1);
+    *e = next_hw(*e, seq);
 }
 
 /// Apply a classified row to in-memory state, returning the *final* outcome.
 /// A management op reported `Applied` by [`decide`] may refine to `Dropped`
 /// here if the registry mutation was a policy no-op (e.g. last-owner
-/// protection; the state is unchanged either way. Shared by
-/// [`replay_with_seed`] and [`replay_audit`].
-// Folds one row into the seven disjoint mutable projections of a ReplayResult;
-// each match arm touches a different subset, so threading them as a single &mut
-// struct would force partial-borrow gymnastics without making the apply clearer.
-#[allow(clippy::too_many_arguments)]
+/// protection; the state is unchanged either way). Shared by
+/// [`replay_with_seed`], [`replay_audit`] and [`history_entry_folding`].
 fn apply_in_memory(
     c: &Classified,
     status: &WriteStatus,
     txid: &str,
     block_time: Option<u32>,
     root_hex: &str,
-    state: &mut BTreeMap<String, KeyState>,
-    init: &mut InitState,
-    auth: &mut AuthRegistry,
-    finalized: &mut bool,
-    version: &mut VersionState,
-    kv_versions: &mut BTreeMap<String, u64>,
-    target_versions: &mut BTreeMap<String, u64>,
+    acc: &mut ReplayResult,
 ) -> RowOutcome {
+    let ReplayResult {
+        init,
+        state,
+        auth,
+        finalized,
+        version,
+        config,
+        kv_versions,
+        target_versions,
+    } = acc;
     match c.outcome {
         RowOutcome::Dropped(reason) => RowOutcome::Dropped(reason),
         RowOutcome::Applied => {
@@ -1075,6 +1070,12 @@ fn apply_in_memory(
                         Ok(()) => RowOutcome::Applied,
                         Err(reason) => RowOutcome::Dropped(reason),
                     }
+                }
+                Op::Config => {
+                    let setting = c.key.as_deref().unwrap_or("");
+                    config.apply(setting, c.value.as_deref().unwrap_or(CONFIG_OFF));
+                    bump_hw(target_versions, management_counter(op, setting), c.seq);
+                    RowOutcome::Applied
                 }
                 Op::Version => {
                     match version.apply_version(c.key.as_deref().unwrap_or(""), c.value.as_deref())
@@ -1143,13 +1144,14 @@ fn apply_in_memory(
                         bump_hw(kv_versions, key, c.seq);
                     }
                     // Confirming owner-only management op: it confers no registry
-                    // change until confirmed, but it *does* advance the target's
+                    // or settings change until confirmed, but it *does* advance the target's
                     // high-water (symmetrically with pending data ops (F1)), so a
                     // writer's back-to-back management ops to the same target each
                     // sign the next sequence and all verify in the live tail rather
                     // than the second colliding on a stale sequence.
-                    Op::OwnerAdd | Op::OwnerDel | Op::WriterAdd | Op::WriterDel => {
-                        bump_hw(target_versions, c.key.clone().unwrap_or_default(), c.seq);
+                    Op::OwnerAdd | Op::OwnerDel | Op::WriterAdd | Op::WriterDel | Op::Config => {
+                        let key = c.key.as_deref().unwrap_or("");
+                        bump_hw(target_versions, management_counter(op, key), c.seq);
                     }
                     // FINALIZE and VERSION are not version-CAS'd and confer no
                     // registry or finalized-flag change until confirmed; no-ops.
@@ -1172,6 +1174,8 @@ pub struct AuditEntry {
     pub txid: String,
     pub text: String,
     pub status: WriteStatus,
+    /// Value (zatoshi) of the output that carried the memo.
+    pub paid: u64,
 }
 
 /// One classified row in a replay history: what the memo was and what happened
@@ -1210,6 +1214,7 @@ pub struct AuditResult {
     pub state: BTreeMap<String, KeyState>,
     pub auth: AuthRegistry,
     pub version: VersionState,
+    pub config: ConfigState,
 }
 
 /// Replay a memo stream from scratch (no seed), recording a [`AuditRow`] per
@@ -1223,13 +1228,7 @@ pub fn replay_audit(
     receiver: &str,
     pk: &secp256k1::PublicKey,
 ) -> AuditResult {
-    let mut state: BTreeMap<String, KeyState> = BTreeMap::new();
-    let mut init = InitState::Uninitialized;
-    let mut auth = AuthRegistry::default();
-    let mut finalized = false;
-    let mut version = VersionState::default();
-    let mut kv_versions: BTreeMap<String, u64> = BTreeMap::new();
-    let mut target_versions: BTreeMap<String, u64> = BTreeMap::new();
+    let mut acc = ReplayResult::default();
     let root_hex = pubkey_bech32(pk);
     let mut rows = Vec::new();
     for entry in entries {
@@ -1239,18 +1238,10 @@ pub fn replay_audit(
             txid,
             text,
             status,
+            paid,
         } = entry;
-        let view = ReplayView {
-            receiver,
-            root_hex: &root_hex,
-            init: &init,
-            auth: &auth,
-            finalized,
-            state: &state,
-            kv_versions: &kv_versions,
-            target_versions: &target_versions,
-        };
-        let Some(c) = classify_in_memory(&text, &status, &view) else {
+        let view = ReplayView::of(receiver, &root_hex, &acc);
+        let Some(c) = classify_in_memory(&text, paid, &status, &view) else {
             continue; // not a zkv memo; not a row
         };
         let signer = c.signer_hex.clone();
@@ -1258,20 +1249,7 @@ pub fn replay_audit(
         // `classify_in_memory` (it compares the wire `seq` against the entity's
         // current version and yields `StaleVersion`), so the audit reason is
         // already precise here; no post-hoc signature bookkeeping needed.
-        let outcome = apply_in_memory(
-            &c,
-            &status,
-            &txid,
-            None,
-            &root_hex,
-            &mut state,
-            &mut init,
-            &mut auth,
-            &mut finalized,
-            &mut version,
-            &mut kv_versions,
-            &mut target_versions,
-        );
+        let outcome = apply_in_memory(&c, &status, &txid, None, &root_hex, &mut acc);
         rows.push(AuditRow {
             mined_height,
             timestamp,
@@ -1286,10 +1264,11 @@ pub fn replay_audit(
     }
     AuditResult {
         rows,
-        init,
-        state,
-        auth,
-        version,
+        init: acc.init,
+        state: acc.state,
+        auth: acc.auth,
+        version: acc.version,
+        config: acc.config,
     }
 }
 
@@ -1411,8 +1390,9 @@ pub fn revoked_roles(audit: &AuditResult) -> Vec<RevokedRole> {
                     }
                 }
             }
-            // Data ops, FINALIZE, and VERSION never grant or revoke a role.
-            Op::Set | Op::SetL | Op::Del | Op::Finalize | Op::Version => {}
+            // Data ops, CONFIG, FINALIZE, and VERSION never grant or revoke a
+            // role.
+            Op::Set | Op::SetL | Op::Del | Op::Config | Op::Finalize | Op::Version => {}
         }
     }
     let mut out: Vec<RevokedRole> = tombstones.into_values().collect();
@@ -1532,10 +1512,10 @@ pub fn granted_roles(audit: &AuditResult) -> Vec<GrantedRole> {
                     held.remove(target);
                 }
             }
-            // VERSION announces a protocol epoch and FINALIZE seals the
-            // database; neither grants authority, so they contribute nothing to
+            // VERSION announces a protocol epoch, CONFIG changes a setting and
+            // FINALIZE seals the database; none grants authority, so they contribute nothing to
             // the granted-roles projection.
-            Op::Set | Op::SetL | Op::Del | Op::Version | Op::Finalize => {}
+            Op::Set | Op::SetL | Op::Del | Op::Version | Op::Config | Op::Finalize => {}
         }
     }
     let mut out: Vec<GrantedRole> = held.into_values().collect();

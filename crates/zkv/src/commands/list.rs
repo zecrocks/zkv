@@ -6,7 +6,7 @@ use crate::{
     data::{self, get_db_paths, open_wallet_db},
     internal::{
         protocol::InitState,
-        state::{load_state, INIT_CONFIRMATIONS},
+        state::{load_state_for, INIT_CONFIRMATIONS},
     },
     ui::format_zec,
 };
@@ -81,7 +81,7 @@ fn describe_db(name: &str, current: Option<&str>, balances: bool) -> String {
     // clean `Initialized` is surfaced so uninitialized (or still-confirming)
     // databases stand out; an unreadable state is skipped silently rather than
     // failing the whole listing.
-    if let Ok(state) = load_state(name, INIT_CONFIRMATIONS, false) {
+    if let Ok(state) = load_state_for(name, INIT_CONFIRMATIONS, false, &[]) {
         match state.init {
             InitState::Initialized => {}
             InitState::Initializing { done, required } => {

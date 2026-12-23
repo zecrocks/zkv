@@ -16,7 +16,7 @@
 //! is needed. The recent tail (last `SAFE_DEPTH` blocks plus mempool) is
 //! always re-replayed in memory by [`super::state::load_state`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{anyhow, Result};
@@ -24,9 +24,9 @@ use rusqlite::{named_params, types::Value, Connection, OptionalExtension, Transa
 use zcash_primitives::transaction::TxId;
 
 use crate::internal::protocol::{
-    bump_hw, decide, parse_text_memo, payload_for, pubkey_bech32, recover_signer, seq_in_window,
-    AuthRegistry, BlockSet, InitState, KeyState, Op, ReplayResult, RowOutcome, Scope, VersionState,
-    WriteStatus, GENESIS_DB_VERSION,
+    decide, management_counter, next_hw, parse_text_memo, payload_for, pubkey_bech32,
+    recover_signer, seq_ok, AuthRegistry, BlockSet, ConfigState, Gate, InitState, KeyState, Op,
+    ReplayResult, RowOutcome, Scope, VersionState, WriteStatus, GENESIS_DB_VERSION,
 };
 
 /// Convert a raw little-endian txid blob into conventional display-order
@@ -83,7 +83,15 @@ pub const SAFE_DEPTH: u32 = 100;
 /// every write the grant authorized, so its deep projection would be missing
 /// both and has to be rebuilt from the chain. The `auth.role` column stores the
 /// scope's wire form, which now includes the prefix.
-const SCHEMA_VERSION: u32 = 13;
+/// v14 adds the `config` table (the settings `CONFIG` memos put in force). A
+/// build that predates `CONFIG` dropped those memos as an unknown opcode, and
+/// with them every write that relied on `open_namespaces`.
+///
+/// **Every new setting, and every new value of an old one, has to bump this
+/// again**, layout change or not: a build that does not know the setting still
+/// promotes the rows after it under rules that may be wrong, and it is this
+/// version that makes the newer build discard them.
+const SCHEMA_VERSION: u32 = 14;
 
 const META_INIT_STATE: &str = "init_state";
 const META_WATERMARK_HEIGHT: &str = "watermark_height";
@@ -125,6 +133,9 @@ pub struct PromoteRow {
     /// Block timestamp (unix seconds) of the mined height, if known.
     pub block_time: Option<u32>,
     pub memo_text: String,
+    /// Value (zatoshi) of the output that carried the memo, which an open write
+    /// is judged on.
+    pub paid: u64,
 }
 
 /// Open the sidecar at `path`, creating it (and the schema) if missing.
@@ -192,6 +203,12 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
             pubkey_bech32 TEXT PRIMARY KEY,
             role TEXT NOT NULL
         );
+        -- Settings put in force by CONFIG memos, as written (a setting back at
+        -- its default has no row).
+        CREATE TABLE IF NOT EXISTS config (
+            setting TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
         -- Per-key replay-protection version: the count of honored data writes
         -- (SET/SETL/DEL) to each key, folded into the ZKV0 signing domain.
         -- Survives a DEL as a tombstone (the `kv` row is gone but the version
@@ -201,7 +218,8 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
             version INTEGER NOT NULL
         );
         -- Per-target replay-protection version for OWNER*/WRITER* management
-        -- ops, keyed by the canonical `zkvid1…` target pubkey. Survives
+        -- ops, keyed by the canonical `zkvid1…` target pubkey, and for CONFIG
+        -- ops, keyed by `config:<setting>`. Survives
         -- revocation (tombstone) so a replayed revoke can't re-fire post-regrant.
         CREATE TABLE IF NOT EXISTS target_version (
             target TEXT PRIMARY KEY,
@@ -222,6 +240,7 @@ pub fn wipe(conn: &mut Connection) -> Result<()> {
         "DROP TABLE IF EXISTS target_version;
          DROP TABLE IF EXISTS kv_version;
          DROP TABLE IF EXISTS auth;
+         DROP TABLE IF EXISTS config;
          DROP TABLE IF EXISTS kv_history;
          DROP TABLE IF EXISTS kv;
          DROP TABLE IF EXISTS meta;",
@@ -254,61 +273,172 @@ pub fn read_init_state(conn: &Connection) -> Result<InitState> {
     )
 }
 
+/// Which keys a replay needs from the snapshot.
+///
+/// The snapshot holds a value and a replay counter for every key ever written,
+/// and the counters outlive the keys, so loading all of it costs memory in
+/// proportion to the database's whole history. In a database that takes open
+/// writes, anyone can add to that. A caller that knows which keys it is asking
+/// about names them instead.
+#[derive(Clone, Copy, Debug)]
+pub enum SeedKeys<'a> {
+    /// The whole projection, for a caller that lists the database.
+    All,
+    /// Only these entries: data keys, and replay counters of management
+    /// targets (`management_counter`). Everything database-wide (init flag,
+    /// registry, settings, version, finalized latch) is always loaded.
+    Only(&'a BTreeSet<String>),
+}
+
 /// Load the snapshot as a `ReplayResult` suitable for seeding
 /// [`super::protocol::replay_with_seed`]. The init flag is loaded from
 /// `meta`; `state` carries the confirmed projection from `kv`; `auth` carries
 /// the owner/writer registry from `auth`. Pending queues are always empty
 /// here (they're a live-tail concept).
-pub fn load_seed(conn: &Connection) -> Result<ReplayResult> {
-    let init = if read_meta_text(conn, META_INIT_STATE)?.as_deref() == Some(INIT_STATE_INITIALIZED)
-    {
-        InitState::Initialized
-    } else {
-        InitState::Uninitialized
-    };
-
-    let mut stmt = conn.prepare("SELECT key, value, txid, block_time FROM kv")?;
-    let mut state: BTreeMap<String, KeyState> = BTreeMap::new();
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let key: String = row.get(0)?;
-        let value: String = row.get(1)?;
-        let last_txid: Option<String> = row.get(2)?;
-        let updated_at: Option<u32> = row
-            .get::<_, Option<i64>>(3)?
-            .map(|t| u32::try_from(t).unwrap_or(u32::MAX));
-        state.insert(
-            key,
-            KeyState {
-                confirmed: Some(value),
-                pending: Vec::new(),
-                updated_at,
-                last_txid,
-            },
-        );
+///
+/// With [`SeedKeys::Only`], a key outside the set reads as never written, so
+/// the set must include every key the entries replayed on top touch.
+pub fn load_seed(conn: &Connection, keys: SeedKeys<'_>) -> Result<ReplayResult> {
+    let mut state = BTreeMap::new();
+    let mut kv_versions = BTreeMap::new();
+    let mut target_versions = BTreeMap::new();
+    match keys {
+        SeedKeys::All => {
+            let mut stmt = conn.prepare("SELECT key, value, txid, block_time FROM kv")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                state.insert(row.get(0)?, key_state(row)?);
+            }
+            kv_versions = load_versions(conn, Counter::Key)?;
+            target_versions = load_versions(conn, Counter::Target)?;
+        }
+        SeedKeys::Only(keys) => {
+            let mut stmt =
+                conn.prepare("SELECT key, value, txid, block_time FROM kv WHERE key = ?1")?;
+            for key in keys {
+                if let Some(ks) = stmt.query_row([key], key_state).optional()? {
+                    state.insert(key.clone(), ks);
+                }
+                if let Some(v) = read_counter(conn, Counter::Key, key)? {
+                    kv_versions.insert(key.clone(), v);
+                }
+                if let Some(v) = read_counter(conn, Counter::Target, key)? {
+                    target_versions.insert(key.clone(), v);
+                }
+            }
+        }
     }
-
-    let auth = load_auth(conn)?;
-    let finalized = read_meta_text(conn, META_FINALIZED)?.as_deref() == Some(FINALIZED_YES);
-    let version = read_version(conn)?;
-    let kv_versions = load_versions(conn, "kv_version", "key")?;
-    let target_versions = load_versions(conn, "target_version", "target")?;
+    let globals = Globals::load(conn)?;
     Ok(ReplayResult {
-        init,
+        init: globals.init,
         state,
-        auth,
-        finalized,
-        version,
+        auth: globals.auth,
+        finalized: globals.finalized,
+        version: globals.version,
+        config: globals.config,
         kv_versions,
         target_versions,
     })
 }
 
-/// Load a `(name -> version)` map from one of the replay-protection version
-/// tables (`kv_version` keyed by `key`, `target_version` keyed by `target`).
-/// `id_col` is the table's id column name. Only non-zero rows are stored, so an
-/// absent entry reads as version 0, the same convention the in-memory maps use.
-fn load_versions(conn: &Connection, table: &str, id_col: &str) -> Result<BTreeMap<String, u64>> {
+/// The confirmed state of one key, from a `(key, value, txid, block_time)` row.
+fn key_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<KeyState> {
+    Ok(KeyState {
+        confirmed: Some(row.get(1)?),
+        pending: Vec::new(),
+        updated_at: row
+            .get::<_, Option<i64>>(3)?
+            .map(|t| u32::try_from(t).unwrap_or(u32::MAX)),
+        last_txid: row.get(2)?,
+    })
+}
+
+/// The database-wide projections: everything replay needs that does not grow
+/// with the number of keys.
+struct Globals {
+    init: InitState,
+    auth: AuthRegistry,
+    config: ConfigState,
+    finalized: bool,
+    version: VersionState,
+}
+
+impl Globals {
+    fn load(conn: &Connection) -> Result<Self> {
+        Ok(Globals {
+            init: read_init_state(conn)?,
+            auth: load_auth(conn)?,
+            config: load_config(conn)?,
+            finalized: read_meta_text(conn, META_FINALIZED)?.as_deref() == Some(FINALIZED_YES),
+            version: read_version(conn)?,
+        })
+    }
+
+    fn persist(&self, tx: &Transaction<'_>) -> Result<()> {
+        if self.init.is_initialized() {
+            write_meta_text(tx, META_INIT_STATE, INIT_STATE_INITIALIZED)?;
+        }
+        if self.finalized {
+            write_meta_text(tx, META_FINALIZED, FINALIZED_YES)?;
+        }
+        persist_auth(tx, &self.auth)?;
+        persist_config(tx, &self.config)?;
+        write_meta_u32(tx, META_DB_VERSION, self.version.version)?;
+        write_meta_text(tx, META_DB_VERSION_BLOCKS, &self.version.blocks.to_wire())
+    }
+}
+
+/// Which of the two replay-protection counter tables to use.
+#[derive(Clone, Copy)]
+enum Counter {
+    /// `kv_version`: data writes, per key.
+    Key,
+    /// `target_version`: management ops, per `management_counter`.
+    Target,
+}
+
+impl Counter {
+    /// The table and its id column.
+    fn table(self) -> (&'static str, &'static str) {
+        match self {
+            Counter::Key => ("kv_version", "key"),
+            Counter::Target => ("target_version", "target"),
+        }
+    }
+}
+
+/// One replay-protection counter, `None` when the entity was never written.
+fn read_counter(conn: &Connection, counter: Counter, id: &str) -> Result<Option<u64>> {
+    let (table, id_col) = counter.table();
+    Ok(conn
+        .prepare_cached(&format!("SELECT version FROM {table} WHERE {id_col} = ?1"))?
+        .query_row([id], |r| r.get::<_, i64>(0))
+        .optional()?
+        .map(|v| v.max(0) as u64))
+}
+
+/// Record that sequence `seq` was honored for `id`, given the counter's value
+/// before it.
+fn bump_counter(
+    tx: &Transaction<'_>,
+    counter: Counter,
+    id: &str,
+    current: u64,
+    seq: u64,
+) -> Result<()> {
+    let (table, id_col) = counter.table();
+    tx.prepare_cached(&format!(
+        "INSERT INTO {table} ({id_col}, version) VALUES (:id, :v)
+         ON CONFLICT({id_col}) DO UPDATE SET version = excluded.version"
+    ))?
+    .execute(named_params! { ":id": id, ":v": next_hw(current, seq) as i64 })?;
+    Ok(())
+}
+
+/// Load a whole replay-protection counter table. An absent entry reads as
+/// version 0, the same convention the in-memory maps use.
+fn load_versions(conn: &Connection, counter: Counter) -> Result<BTreeMap<String, u64>> {
+    let (table, id_col) = counter.table();
     let mut out = BTreeMap::new();
     let mut stmt = conn.prepare(&format!("SELECT {id_col}, version FROM {table}"))?;
     let mut rows = stmt.query([])?;
@@ -320,21 +450,25 @@ fn load_versions(conn: &Connection, table: &str, id_col: &str) -> Result<BTreeMa
     Ok(out)
 }
 
-/// Rewrite a replay-protection version table to match `versions`. Like
-/// [`persist_auth`], a full replace inside the promote transaction keeps the
-/// table exactly in sync with the projection (the maps are small).
-fn persist_versions(
-    tx: &Transaction<'_>,
-    table: &str,
-    id_col: &str,
-    versions: &BTreeMap<String, u64>,
-) -> Result<()> {
-    tx.execute(&format!("DELETE FROM {table}"), [])?;
-    let mut stmt = tx.prepare(&format!(
-        "INSERT INTO {table} ({id_col}, version) VALUES (:id, :v)"
-    ))?;
-    for (id, v) in versions {
-        stmt.execute(named_params! { ":id": id, ":v": *v as i64 })?;
+/// Rebuild the [`ConfigState`] from the `config` table.
+fn load_config(conn: &Connection) -> Result<ConfigState> {
+    let mut config = ConfigState::default();
+    let mut stmt = conn.prepare("SELECT setting, value FROM config")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        config.apply(&row.get::<_, String>(0)?, &row.get::<_, String>(1)?);
+    }
+    Ok(config)
+}
+
+/// Rewrite the `config` table to match `config`, like [`persist_auth`].
+fn persist_config(tx: &Transaction<'_>, config: &ConfigState) -> Result<()> {
+    tx.execute("DELETE FROM config", [])?;
+    for (setting, value) in config.entries() {
+        tx.execute(
+            "INSERT INTO config (setting, value) VALUES (?1, ?2)",
+            [setting, value],
+        )?;
     }
     Ok(())
 }
@@ -568,32 +702,17 @@ pub fn promote(
         return Ok(());
     }
     let tx = conn.transaction()?;
-    let mut init_state = read_init_state_in_tx(&tx)?;
-    let started_uninitialized = matches!(init_state, InitState::Uninitialized);
-    // The registry, finalized latch, required version, and per-entity
-    // replay-protection counters are materialized projections of every confirmed
-    // op so far. Load them, fold this batch on top (so the rules compose across
-    // promote batches), and persist them back below. (Transaction derefs to
-    // Connection.)
-    let mut auth = load_auth(&tx)?;
-    let mut finalized = read_meta_text(&tx, META_FINALIZED)?.as_deref() == Some(FINALIZED_YES);
-    let mut version = read_version(&tx)?;
-    let mut kv_versions = load_versions(&tx, "kv_version", "key")?;
-    let mut target_versions = load_versions(&tx, "target_version", "target")?;
+    // The database-wide projections (registry, settings, finalized latch,
+    // required version). Load them, fold this batch on top (so the rules compose
+    // across promote batches), and persist them back below. The per-key
+    // projections stay in SQLite: each row reads and writes only its own, so a
+    // promote costs what the batch holds, not what the database holds.
+    // (Transaction derefs to Connection.)
+    let mut globals = Globals::load(&tx)?;
+    let started_uninitialized = matches!(globals.init, InitState::Uninitialized);
     let root_hex = pubkey_bech32(pk);
     for row in rows {
-        apply_row(
-            &tx,
-            row,
-            receiver,
-            &root_hex,
-            &mut init_state,
-            &mut auth,
-            &mut finalized,
-            &mut version,
-            &mut kv_versions,
-            &mut target_versions,
-        )?;
+        apply_row(&tx, row, receiver, &root_hex, &mut globals)?;
     }
     // Genesis safety: never advance the watermark while the database is still
     // uninitialized. If this batch started uninitialized and contained no valid
@@ -607,7 +726,7 @@ pub fn promote(
     // the INIT advances the watermark atomically with initialization. While
     // uninitialized every data/management op is dropped as `NotInitialized`, so
     // nothing was written to `kv`/`kv_history` to lose here.
-    if started_uninitialized && matches!(init_state, InitState::Uninitialized) {
+    if started_uninitialized && matches!(globals.init, InitState::Uninitialized) {
         return Ok(());
     }
     // Watermark advances to the last row regardless of whether it was a
@@ -619,38 +738,21 @@ pub fn promote(
     write_meta_u32(&tx, META_WATERMARK_HEIGHT, last.mined_height)?;
     write_meta_blob(&tx, META_WATERMARK_TXID, &last.txid)?;
     write_meta_u32(&tx, META_WATERMARK_OUTPUT_INDEX, last.output_index)?;
-    if matches!(init_state, InitState::Initialized) {
-        write_meta_text(&tx, META_INIT_STATE, INIT_STATE_INITIALIZED)?;
-    }
-    if finalized {
-        write_meta_text(&tx, META_FINALIZED, FINALIZED_YES)?;
-    }
-    persist_auth(&tx, &auth)?;
-    persist_versions(&tx, "kv_version", "key", &kv_versions)?;
-    persist_versions(&tx, "target_version", "target", &target_versions)?;
-    write_meta_u32(&tx, META_DB_VERSION, version.version)?;
-    write_meta_text(&tx, META_DB_VERSION_BLOCKS, &version.blocks.to_wire())?;
+    globals.persist(&tx)?;
     tx.commit()?;
     Ok(())
 }
 
-// The persisted twin of `apply_in_memory`: a SQL transaction plus the same
-// registry / version / finalized projections and the per-entity version maps.
-// Its key/value state lives in SQLite (not an in-memory map), so it can't share
-// `apply_in_memory`'s accumulator; the shared decision (decide + seq_in_window)
-// is already factored out, leaving these store-specific args intrinsic.
-#[allow(clippy::too_many_arguments)]
+// The persisted twin of `apply_in_memory`. Its key/value state and counters live
+// in SQLite (not in-memory maps), so it can't share `apply_in_memory`'s
+// accumulator; the shared decision (`decide` + `seq_ok` + `next_hw`) is factored
+// out, leaving only what is specific to the store.
 fn apply_row(
     tx: &Transaction<'_>,
     row: &PromoteRow,
     receiver: &str,
     root_hex: &str,
-    init_state: &mut InitState,
-    auth: &mut AuthRegistry,
-    finalized: &mut bool,
-    version: &mut VersionState,
-    kv_versions: &mut BTreeMap<String, u64>,
-    target_versions: &mut BTreeMap<String, u64>,
+    globals: &mut Globals,
 ) -> Result<()> {
     let Some(cmd) = parse_text_memo(&row.memo_text) else {
         return Ok(());
@@ -664,12 +766,22 @@ fn apply_row(
     };
     let signer_hex = pubkey_bech32(&signer);
 
-    // version-CAS (bounded-forward) via the shared `seq_in_window`, so this
+    // version-CAS (bounded-forward) via the shared `seq_ok`, so this
     // persisted path can't drift from the in-memory replay: a versioned op whose
     // wire `seq` falls outside the entity's accepted window is a defeated replay
     // / lost CAS (or a desync beyond tolerance) and is dropped without applying
     // or advancing the projection.
-    if !seq_in_window(cmd.op, &cmd.key, cmd.seq, kv_versions, target_versions) {
+    let (counter, counter_id) = if cmd.op.is_data() {
+        (Counter::Key, cmd.key.clone())
+    } else {
+        (Counter::Target, management_counter(cmd.op, &cmd.key))
+    };
+    let current = if cmd.op.is_versioned() {
+        read_counter(tx, counter, &counter_id)?.unwrap_or(0)
+    } else {
+        0
+    };
+    if !seq_ok(cmd.op, cmd.seq, current) {
         tracing::debug!(
             key = %cmd.key, seq = cmd.seq,
             "snapshot promote dropped out-of-window memo"
@@ -694,12 +806,16 @@ fn apply_row(
         cmd.op,
         &cmd.key,
         &signer_hex,
-        root_hex,
         &WriteStatus::Confirmed,
-        init_state,
-        auth,
-        *finalized,
+        Gate {
+            root_hex,
+            init: &globals.init,
+            auth: &globals.auth,
+            config: &globals.config,
+            finalized: globals.finalized,
+        },
         key_exists,
+        row.paid,
     );
     match outcome {
         RowOutcome::Dropped(reason) => {
@@ -712,8 +828,8 @@ fn apply_row(
                 // The root key becomes owner #1. The INIT is also recorded in
                 // kv_history (key = the zkv address) so `zkv history` can show
                 // the database's genesis event; it never touches `kv`.
-                *init_state = InitState::Initialized;
-                auth.insert_owner(root_hex.to_owned());
+                globals.init = InitState::Initialized;
+                globals.auth.insert_owner(root_hex.to_owned());
                 tx.execute(
                     "INSERT INTO kv_history (mined_height, txid, output_index, key, op, value, signature, block_time, signer, seq, comment)
                      VALUES (:h, :t, :i, :k, 'INIT', NULL, :sig, :bt, :signer, 0, :comment)",
@@ -730,23 +846,38 @@ fn apply_row(
                 )?;
             }
             Op::OwnerAdd | Op::OwnerDel | Op::WriterAdd | Op::WriterDel => {
-                let result = auth.apply_management(cmd.op, &cmd.key, cmd.value.as_deref());
+                let result = globals
+                    .auth
+                    .apply_management(cmd.op, &cmd.key, cmd.value.as_deref());
                 // Advance the target's high-water for EVERY owner-authorized,
                 // in-window management op, even a policy no-op
                 // (LastOwnerProtected), so an unbumped on-chain memo can't be
                 // replayed once a state-dependent rejection later flips. Mirrors
                 // `apply_in_memory` exactly so the snapshot and live tail stay in
                 // lockstep (closing the OWNERDEL-replay gap identically in both).
-                bump_hw(target_versions, cmd.key.clone(), cmd.seq);
+                bump_counter(tx, counter, &counter_id, current, cmd.seq)?;
                 if let Err(reason) = result {
                     tracing::debug!(%reason, "snapshot promote dropped management op");
                 }
+            }
+            // A setting: db-global like the registry, so nothing is written to
+            // `kv`/`kv_history`.
+            Op::Config => {
+                let value = cmd
+                    .value
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("CONFIG without value"))?;
+                globals.config.apply(&cmd.key, value);
+                bump_counter(tx, counter, &counter_id, current, cmd.seq)?;
             }
             Op::Version => {
                 // db-global meta change; not a per-key or registry event, so
                 // nothing is written to `kv`/`kv_history`. The version + block
                 // flags are persisted to `meta` at the end of `promote`.
-                if let Err(reason) = version.apply_version(&cmd.key, cmd.value.as_deref()) {
+                if let Err(reason) = globals
+                    .version
+                    .apply_version(&cmd.key, cmd.value.as_deref())
+                {
                     tracing::debug!(%reason, "snapshot promote dropped version op");
                 }
             }
@@ -754,7 +885,7 @@ fn apply_row(
             // written to kv_history (only INIT/SET/SETL/DEL are); the latch is
             // persisted to `meta` after the batch.
             Op::Finalize => {
-                *finalized = true;
+                globals.finalized = true;
             }
             Op::Set | Op::SetL => {
                 let value = cmd.value.ok_or_else(|| anyhow!("SET without value"))?;
@@ -796,7 +927,7 @@ fn apply_row(
                         ":comment": &cmd.comment,
                     },
                 )?;
-                bump_hw(kv_versions, cmd.key.clone(), cmd.seq);
+                bump_counter(tx, counter, &counter_id, current, cmd.seq)?;
             }
             Op::Del => {
                 tx.execute(
@@ -820,7 +951,7 @@ fn apply_row(
                 )?;
                 // Tombstone: the `kv` row is gone but the high-water persists, so
                 // a replayed original creation can't recreate the key.
-                bump_hw(kv_versions, cmd.key.clone(), cmd.seq);
+                bump_counter(tx, counter, &counter_id, current, cmd.seq)?;
             }
         },
     }
@@ -845,23 +976,6 @@ fn persist_auth(tx: &Transaction<'_>, auth: &AuthRegistry) -> Result<()> {
         )?;
     }
     Ok(())
-}
-
-fn read_init_state_in_tx(tx: &Transaction<'_>) -> Result<InitState> {
-    let v: Option<String> = tx
-        .query_row(
-            "SELECT v FROM meta WHERE k = :k",
-            named_params! { ":k": META_INIT_STATE },
-            |r| r.get(0),
-        )
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            other => Err(other),
-        })?;
-    Ok(match v.as_deref() {
-        Some(INIT_STATE_INITIALIZED) => InitState::Initialized,
-        _ => InitState::Uninitialized,
-    })
 }
 
 /// Read the projected [`VersionState`] from `meta`. Accepts `&Connection` or
@@ -947,7 +1061,7 @@ fn write_meta_blob(tx: &Transaction<'_>, k: &str, v: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::internal::protocol::{
-        build_init_memo, build_memo, parse_text_memo, pubkey_bech32, render_memo_text,
+        build_init_memo, build_memo, own_section, parse_text_memo, pubkey_bech32, render_memo_text,
         replay_audit, sign_command, signed_init_payload, signed_payload, signing_domain,
         verify_command, AuditEntry, RowOutcome, VERSION_WINDOW,
     };
@@ -1052,6 +1166,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: init_memo_text(&sk, addr),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 101,
@@ -1059,6 +1174,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: op_memo_text(&sk, addr, Op::Set, "a", Some("1")),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 102,
@@ -1066,6 +1182,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: op_memo_text(&sk, addr, Op::Set, "b", Some("stable")),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 103,
@@ -1074,6 +1191,7 @@ mod tests {
                 block_time: None,
                 // Second write to "a", version 1.
                 memo_text: op_memo_text_v(&sk, addr, Op::Set, "a", Some("2"), 1),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 104,
@@ -1082,6 +1200,7 @@ mod tests {
                 block_time: None,
                 // Second write to "b" (after its create), version 1.
                 memo_text: op_memo_text_v(&sk, addr, Op::Del, "b", None, 1),
+                paid: 0,
             },
         ];
         promote(&mut conn, &rows, addr, &pk).unwrap();
@@ -1128,7 +1247,10 @@ mod tests {
 
         // Init state recorded.
         assert!(
-            matches!(load_seed(&conn).unwrap().init, InitState::Initialized),
+            matches!(
+                load_seed(&conn, SeedKeys::All).unwrap().init,
+                InitState::Initialized
+            ),
             "INIT should have persisted",
         );
     }
@@ -1186,7 +1308,11 @@ mod tests {
 
         // The per-key high-water held at 2 (it never regressed to the replayed 0).
         assert_eq!(
-            load_seed(&conn).unwrap().kv_versions.get("k").copied(),
+            load_seed(&conn, SeedKeys::All)
+                .unwrap()
+                .kv_versions
+                .get("k")
+                .copied(),
             Some(2)
         );
     }
@@ -1220,7 +1346,11 @@ mod tests {
             .unwrap();
         assert_eq!(k_rows, 0, "a beyond-window sequence must not land in kv");
         assert_eq!(
-            load_seed(&conn).unwrap().kv_versions.get("k").copied(),
+            load_seed(&conn, SeedKeys::All)
+                .unwrap()
+                .kv_versions
+                .get("k")
+                .copied(),
             None
         );
     }
@@ -1255,6 +1385,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: init_memo_text(&sk, addr),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 101,
@@ -1262,6 +1393,7 @@ mod tests {
                 output_index: 0,
                 block_time: Some(1_700_000_101),
                 memo_text: op_memo_text(&sk, addr, Op::Set, "a", Some("first")),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 101,
@@ -1269,6 +1401,7 @@ mod tests {
                 output_index: 1,
                 block_time: Some(1_700_000_101),
                 memo_text: op_memo_text(&sk, addr, Op::Set, "b", Some("x")),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 101,
@@ -1278,6 +1411,7 @@ mod tests {
                 // Foreign memo riding in the same sendmany: not ZKV0, so
                 // replay skips it, but its slot must not derail the others.
                 memo_text: "just a normal memo".to_string(),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 101,
@@ -1287,6 +1421,7 @@ mod tests {
                 // Second write to "a" in the SAME tx, version 1. Being at a
                 // higher output_index, it must win.
                 memo_text: op_memo_text_v(&sk, addr, Op::Set, "a", Some("second"), 1),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 101,
@@ -1296,13 +1431,14 @@ mod tests {
                 // DEL "b" in the same tx (b's version 1): removes the create
                 // that happened two outputs earlier.
                 memo_text: op_memo_text_v(&sk, addr, Op::Del, "b", None, 1),
+                paid: 0,
             },
         ];
         promote(&mut conn, &rows, addr, &pk).unwrap();
 
         // Final kv: a wins from the later output ("second"); b created then
         // deleted within the one tx, so it is absent.
-        let seed = load_seed(&conn).unwrap();
+        let seed = load_seed(&conn, SeedKeys::All).unwrap();
         assert_eq!(
             seed.state.get("a").and_then(|k| k.confirmed.as_deref()),
             Some("second"),
@@ -1387,6 +1523,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: init_memo_text(&sk, addr),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 101,
@@ -1394,6 +1531,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: commented.clone(),
+                paid: 0,
             },
         ];
         // A commented write that recovers an authorized signer must apply; if
@@ -1437,6 +1575,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: op_memo_text(&sk, addr, Op::Set, "pre", Some("ghost")),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 101,
@@ -1444,6 +1583,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: init_memo_text(&sk, addr),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 102,
@@ -1451,11 +1591,12 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: op_memo_text(&sk, addr, Op::Set, "post", Some("kept")),
+                paid: 0,
             },
         ];
         promote(&mut conn, &rows, addr, &pk).unwrap();
 
-        let seed = load_seed(&conn).unwrap();
+        let seed = load_seed(&conn, SeedKeys::All).unwrap();
         assert!(matches!(seed.init, InitState::Initialized));
         assert!(
             !seed.state.contains_key("pre"),
@@ -1495,6 +1636,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: op_memo_text(&sk, addr, Op::Set, "early", Some("ghost")),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 201,
@@ -1502,6 +1644,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: "plain text, not a zkv memo".to_owned(),
+                paid: 0,
             },
         ];
         promote(&mut conn, &rows, addr, &pk).unwrap();
@@ -1531,6 +1674,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: op_memo_text(&sk, addr, Op::Set, "early", Some("ghost")),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 202,
@@ -1538,6 +1682,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: init_memo_text(&sk, addr),
+                paid: 0,
             },
         ];
         promote(&mut conn, &rows2, addr, &pk).unwrap();
@@ -1564,6 +1709,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: init_memo_text(&sk, addr),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 101,
@@ -1571,6 +1717,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: "hello, plain text, not zkv".to_owned(),
+                paid: 0,
             },
         ];
         promote(&mut conn, &rows, addr, &pk).unwrap();
@@ -1599,6 +1746,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: init_memo_text(&sk, addr),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 101,
@@ -1606,6 +1754,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: op_memo_text(&sk, addr, Op::Set, "a", Some("1")),
+                paid: 0,
             },
         ];
         promote(&mut conn, &rows, addr, &pk).unwrap();
@@ -1618,6 +1767,7 @@ mod tests {
             output_index: 0,
             block_time: None,
             memo_text: op_memo_text(&sk, addr, Op::Set, "b", Some("1")),
+            paid: 0,
         }];
         let err = promote(&mut conn, &conflict, addr, &pk)
             .expect_err("a fresh write reusing an existing kv_history PK must conflict");
@@ -1628,7 +1778,7 @@ mod tests {
             "unexpected error: {msg}",
         );
         // State from the first promote is intact (rollback worked).
-        let seed = load_seed(&conn).unwrap();
+        let seed = load_seed(&conn, SeedKeys::All).unwrap();
         assert_eq!(
             seed.state.get("a").and_then(|k| k.confirmed.as_deref()),
             Some("1")
@@ -1664,6 +1814,7 @@ mod tests {
                     output_index: 0,
                     block_time: None,
                     memo_text: init_memo_text(&sk, addr),
+                    paid: 0,
                 },
                 PromoteRow {
                     mined_height: 101,
@@ -1671,16 +1822,17 @@ mod tests {
                     output_index: 0,
                     block_time: None,
                     memo_text: op_memo_text(&sk, addr, Op::Set, "a", Some("1")),
+                    paid: 0,
                 },
             ],
             addr,
             &pk,
         )
         .unwrap();
-        assert!(!load_seed(&conn).unwrap().state.is_empty());
+        assert!(!load_seed(&conn, SeedKeys::All).unwrap().state.is_empty());
 
         wipe(&mut conn).unwrap();
-        let seed = load_seed(&conn).unwrap();
+        let seed = load_seed(&conn, SeedKeys::All).unwrap();
         assert!(seed.state.is_empty());
         assert!(matches!(seed.init, InitState::Uninitialized));
         let wm = read_watermark(&conn).unwrap();
@@ -1714,6 +1866,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: init_memo_text(&sk, addr),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 101,
@@ -1721,6 +1874,7 @@ mod tests {
                 output_index: 0,
                 block_time: Some(1_700_000_101),
                 memo_text: set_a.clone(),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 102,
@@ -1728,6 +1882,7 @@ mod tests {
                 output_index: 1,
                 block_time: Some(1_700_000_102),
                 memo_text: set_b.clone(),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 103,
@@ -1735,6 +1890,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: del_a.clone(),
+                paid: 0,
             },
         ];
         promote(&mut conn, &rows, addr, &pk).unwrap();
@@ -1798,7 +1954,7 @@ mod tests {
 
         // The `kv` cache carries the latest write's time + txid per key; "a"
         // was deleted so only "b" remains, with its SET-b metadata.
-        let seed = load_seed(&conn).unwrap();
+        let seed = load_seed(&conn, SeedKeys::All).unwrap();
         assert!(!seed.state.contains_key("a"), "deleted key absent from kv");
         let b = seed.state.get("b").expect("b present");
         assert_eq!(b.updated_at, Some(1_700_000_102));
@@ -1824,6 +1980,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: init_memo_text(&root_sk, addr),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 101,
@@ -1837,6 +1994,7 @@ mod tests {
                     &pubkey_bech32(&w_pk),
                     Some("CREATE,UPDATE"),
                 ),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 102,
@@ -1844,6 +2002,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: op_memo_text(&w_sk, addr, Op::Set, "price", Some("v")),
+                paid: 0,
             },
         ];
         promote(&mut conn, &rows, addr, &root_pk).unwrap();
@@ -1868,6 +2027,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: init_memo_text(&sk, addr),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 101,
@@ -1875,6 +2035,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: op_memo_text(&sk, addr, Op::Set, "a", Some("1")),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 102,
@@ -1882,6 +2043,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: op_memo_text(&sk, addr, Op::Set, "b", Some("x")),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 103,
@@ -1890,6 +2052,7 @@ mod tests {
                 block_time: None,
                 // DEL "a" is the second write to "a" → version 1.
                 memo_text: op_memo_text_v(&sk, addr, Op::Del, "a", None, 1),
+                paid: 0,
             },
         ];
         promote(&mut conn, &rows, addr, &pk).unwrap();
@@ -1949,6 +2112,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: init_memo_text(&sk, addr),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 101,
@@ -1956,6 +2120,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: op_memo_text(&sk, addr, Op::Set, "a", Some("plain")),
+                paid: 0,
             },
             PromoteRow {
                 mined_height: 102,
@@ -1964,6 +2129,7 @@ mod tests {
                 block_time: None,
                 // Second write to "a" (SET and SETL share the counter) → v1.
                 memo_text: op_memo_text_v(&sk, addr, Op::SetL, "a", Some("multi\nline"), 1),
+                paid: 0,
             },
         ];
         promote(&mut conn, &rows, addr, &pk).unwrap();
@@ -2022,6 +2188,7 @@ mod tests {
                     output_index: 0,
                     block_time: None,
                     memo_text: init_memo_text(&sk, addr),
+                    paid: 0,
                 },
                 PromoteRow {
                     mined_height: 101,
@@ -2029,6 +2196,7 @@ mod tests {
                     output_index: 0,
                     block_time: None,
                     memo_text: op_memo_text(&sk, addr, Op::SetL, "k", Some("")),
+                    paid: 0,
                 },
             ],
             addr,
@@ -2039,7 +2207,7 @@ mod tests {
             .query_row("SELECT value FROM kv WHERE key = 'k'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(value, "");
-        let seed = load_seed(&conn).unwrap();
+        let seed = load_seed(&conn, SeedKeys::All).unwrap();
         assert_eq!(
             seed.state.get("k").and_then(|ks| ks.confirmed.as_deref()),
             Some(""),
@@ -2090,6 +2258,7 @@ mod tests {
                     output_index: 0,
                     block_time: None,
                     memo_text: m.clone(),
+                    paid: 0,
                 })
                 .collect()
         };
@@ -2117,7 +2286,7 @@ mod tests {
             // raw db connection) but exercising it here proves the
             // serialized form round-trips through SQLite without
             // mangling SETL values (empty strings, newlines, etc.).
-            let mid_seed = load_seed(&conn).unwrap();
+            let mid_seed = load_seed(&conn, SeedKeys::All).unwrap();
             for (k, ks) in &mid_seed.state {
                 // Confirm that what load_seed returns equals what the
                 // kv table has at this point.
@@ -2245,6 +2414,7 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: init_memo_text(&sk, addr),
+                paid: 0,
             }],
             addr,
             &pk,
@@ -2253,7 +2423,7 @@ mod tests {
         let rows = auth_rows(&conn);
         assert_eq!(rows, vec![(pubkey_bech32(&pk), "owner".to_string())]);
         // And load_seed reflects it.
-        let seed = load_seed(&conn).unwrap();
+        let seed = load_seed(&conn, SeedKeys::All).unwrap();
         assert!(seed.auth.is_owner(&pubkey_bech32(&pk)));
     }
 
@@ -2276,6 +2446,7 @@ mod tests {
                     output_index: 0,
                     block_time: None,
                     memo_text: init_memo_text(&root_sk, addr),
+                    paid: 0,
                 },
                 PromoteRow {
                     mined_height: 101,
@@ -2289,6 +2460,7 @@ mod tests {
                         &pubkey_bech32(&owner2_pk),
                         None,
                     ),
+                    paid: 0,
                 },
                 PromoteRow {
                     mined_height: 102,
@@ -2302,6 +2474,7 @@ mod tests {
                         &pubkey_bech32(&w_pk),
                         Some("CREATE,UPDATE"),
                     ),
+                    paid: 0,
                 },
             ],
             addr,
@@ -2309,7 +2482,7 @@ mod tests {
         )
         .unwrap();
 
-        let seed = load_seed(&conn).unwrap();
+        let seed = load_seed(&conn, SeedKeys::All).unwrap();
         assert!(seed.auth.is_owner(&pubkey_bech32(&root_pk)));
         assert!(seed.auth.is_owner(&pubkey_bech32(&owner2_pk)));
         match seed.auth.authority_of(&pubkey_bech32(&w_pk)) {
@@ -2332,6 +2505,7 @@ mod tests {
             output_index: 0,
             block_time: None,
             memo_text,
+            paid: 0,
         };
         promote(
             &mut conn,
@@ -2362,7 +2536,7 @@ mod tests {
         )
         .unwrap();
 
-        let seed = load_seed(&conn).unwrap();
+        let seed = load_seed(&conn, SeedKeys::All).unwrap();
         match seed.auth.authority_of(&pubkey_bech32(&w_pk)) {
             Some(crate::internal::protocol::Authority::Writer(scope)) => {
                 assert_eq!(scope.to_wire(), "CREATE,UPDATE users/alice");
@@ -2394,6 +2568,7 @@ mod tests {
                     output_index: 0,
                     block_time: None,
                     memo_text: init_memo_text(&root_sk, addr),
+                    paid: 0,
                 },
                 PromoteRow {
                     mined_height: 101,
@@ -2401,6 +2576,7 @@ mod tests {
                     output_index: 0,
                     block_time: None,
                     memo_text: op_memo_text(&root_sk, addr, Op::Set, "k", Some("v")),
+                    paid: 0,
                 },
                 // Seal the database.
                 PromoteRow {
@@ -2409,6 +2585,7 @@ mod tests {
                     output_index: 0,
                     block_time: None,
                     memo_text: op_memo_text(&root_sk, addr, Op::Finalize, "", None),
+                    paid: 0,
                 },
                 // A post-FINALIZE write must be dropped by the promote path too.
                 PromoteRow {
@@ -2417,6 +2594,7 @@ mod tests {
                     output_index: 0,
                     block_time: None,
                     memo_text: op_memo_text(&root_sk, addr, Op::Set, "k", Some("after")),
+                    paid: 0,
                 },
             ],
             addr,
@@ -2425,7 +2603,7 @@ mod tests {
         .unwrap();
 
         // The latch is persisted and reloaded.
-        let seed = load_seed(&conn).unwrap();
+        let seed = load_seed(&conn, SeedKeys::All).unwrap();
         assert!(seed.finalized, "promoted FINALIZE must persist the seal");
         // The pre-FINALIZE value survives; the post-FINALIZE SET never applied.
         let v: String = conn
@@ -2451,6 +2629,7 @@ mod tests {
                     output_index: 0,
                     block_time: None,
                     memo_text: init_memo_text(&root_sk, addr),
+                    paid: 0,
                 },
                 PromoteRow {
                     mined_height: 101,
@@ -2458,6 +2637,7 @@ mod tests {
                     output_index: 0,
                     block_time: None,
                     memo_text: op_memo_text(&root_sk, addr, Op::Finalize, "", None),
+                    paid: 0,
                 },
             ],
             addr,
@@ -2474,13 +2654,14 @@ mod tests {
                 output_index: 0,
                 block_time: None,
                 memo_text: op_memo_text(&root_sk, addr, Op::Set, "k", Some("v")),
+                paid: 0,
             }],
             addr,
             &root_pk,
         )
         .unwrap();
 
-        assert!(load_seed(&conn).unwrap().finalized);
+        assert!(load_seed(&conn, SeedKeys::All).unwrap().finalized);
         let exists: Option<i64> = conn
             .query_row("SELECT 1 FROM kv WHERE key = 'k'", [], |r| r.get(0))
             .optional()
@@ -2506,6 +2687,7 @@ mod tests {
                     output_index: 0,
                     block_time: None,
                     memo_text: init_memo_text(&root_sk, addr),
+                    paid: 0,
                 },
                 PromoteRow {
                     mined_height: 101,
@@ -2519,6 +2701,7 @@ mod tests {
                         &pubkey_bech32(&w_pk),
                         Some("CREATE"),
                     ),
+                    paid: 0,
                 },
                 PromoteRow {
                     mined_height: 102,
@@ -2526,6 +2709,7 @@ mod tests {
                     output_index: 0,
                     block_time: None,
                     memo_text: op_memo_text(&root_sk, addr, Op::Set, "k", Some("owner")),
+                    paid: 0,
                 },
                 // Create-only writer tries to overwrite: dropped.
                 PromoteRow {
@@ -2534,6 +2718,7 @@ mod tests {
                     output_index: 0,
                     block_time: None,
                     memo_text: op_memo_text(&w_sk, addr, Op::Set, "k", Some("hijack")),
+                    paid: 0,
                 },
                 // But can create a new key.
                 PromoteRow {
@@ -2542,6 +2727,7 @@ mod tests {
                     output_index: 0,
                     block_time: None,
                     memo_text: op_memo_text(&w_sk, addr, Op::Set, "fresh", Some("ok")),
+                    paid: 0,
                 },
             ],
             addr,
@@ -2549,7 +2735,7 @@ mod tests {
         )
         .unwrap();
 
-        let seed = load_seed(&conn).unwrap();
+        let seed = load_seed(&conn, SeedKeys::All).unwrap();
         assert_eq!(
             seed.state.get("k").and_then(|ks| ks.confirmed.as_deref()),
             Some("owner"),
@@ -2580,6 +2766,7 @@ mod tests {
                     output_index: 0,
                     block_time: None,
                     memo_text: init_memo_text(&root_sk, addr),
+                    paid: 0,
                 },
                 PromoteRow {
                     mined_height: 101,
@@ -2587,6 +2774,7 @@ mod tests {
                     output_index: 0,
                     block_time: None,
                     memo_text: op_memo_text(&attacker_sk, addr, Op::Set, "k", Some("evil")),
+                    paid: 0,
                 },
             ],
             addr,
@@ -2594,7 +2782,7 @@ mod tests {
         )
         .unwrap();
 
-        let seed = load_seed(&conn).unwrap();
+        let seed = load_seed(&conn, SeedKeys::All).unwrap();
         assert!(seed.state.is_empty(), "unauthorized write must not land");
         // And the unauthorized write isn't in history either (the genesis
         // INIT row, keyed by the address, is expected and excluded here).
@@ -2623,6 +2811,7 @@ mod tests {
                     output_index: 0,
                     block_time: None,
                     memo_text: init_memo_text(&root_sk, addr),
+                    paid: 0,
                 },
                 PromoteRow {
                     mined_height: 101,
@@ -2636,6 +2825,7 @@ mod tests {
                         &pubkey_bech32(&w_pk),
                         Some("CREATE"),
                     ),
+                    paid: 0,
                 },
                 // Writer self-promotes: dropped.
                 PromoteRow {
@@ -2644,6 +2834,7 @@ mod tests {
                     output_index: 0,
                     block_time: None,
                     memo_text: op_memo_text(&w_sk, addr, Op::OwnerAdd, &pubkey_bech32(&w_pk), None),
+                    paid: 0,
                 },
             ],
             addr,
@@ -2651,7 +2842,7 @@ mod tests {
         )
         .unwrap();
 
-        let seed = load_seed(&conn).unwrap();
+        let seed = load_seed(&conn, SeedKeys::All).unwrap();
         assert!(
             !seed.auth.is_owner(&pubkey_bech32(&w_pk)),
             "writer must not self-promote at snapshot layer",
@@ -2707,6 +2898,7 @@ mod tests {
                     output_index: 0,
                     block_time: None,
                     memo_text: m.clone(),
+                    paid: 0,
                 })
                 .collect()
         };
@@ -2774,10 +2966,11 @@ mod tests {
                 output_index: 0,
                 memo_text: memo_text.clone(),
                 block_time: None,
+                paid: 0,
             })
             .collect();
         promote(&mut conn, &rows, addr, &root_pk).unwrap();
-        let from_snapshot = load_seed(&conn).unwrap();
+        let from_snapshot = load_seed(&conn, SeedKeys::All).unwrap();
 
         // In-memory history path (all rows confirmed).
         let hist = replay_audit(
@@ -2787,6 +2980,7 @@ mod tests {
                 txid: String::new(),
                 text,
                 status: WriteStatus::Confirmed,
+                paid: 0,
             }),
             addr,
             &root_pk,
@@ -2824,6 +3018,113 @@ mod tests {
         );
     }
 
+    /// The rows of a database that takes paid open writes, with writes that
+    /// both honor and break its rules.
+    fn open_database_rows(addr: &str) -> (Vec<PromoteRow>, String) {
+        let (root_sk, _) = keypair();
+        let (w_sk, w_pk) = keypair_from(6);
+        let mine = format!("{}bio", own_section(&pubkey_bech32(&w_pk)));
+        let config = |k, v, n| op_memo_text_v(&root_sk, addr, Op::Config, k, Some(v), n);
+        let memos = vec![
+            (init_memo_text(&root_sk, addr), 0),
+            (config("open_namespaces", "on", 0), 0),
+            (config("min_write_zat", "1000", 0), 0),
+            (op_memo_text(&w_sk, addr, Op::Set, &mine, Some("1")), 1000),
+            (
+                op_memo_text_v(&w_sk, addr, Op::Set, &mine, Some("2"), 1),
+                999,
+            ),
+            (op_memo_text(&w_sk, addr, Op::Set, "plain", Some("x")), 1000),
+            (config("min_write_zat", "off", 1), 0),
+            (op_memo_text_v(&w_sk, addr, Op::Set, &mine, Some("3"), 1), 0),
+            (config("offchain", "on", 0), 0),
+            (op_memo_text(&root_sk, addr, Op::Set, "other", Some("y")), 0),
+        ];
+        let rows = memos
+            .into_iter()
+            .enumerate()
+            .map(|(i, (text, paid))| PromoteRow {
+                paid,
+                ..promote_row(i as u8 + 1, 100 + i as u32, text)
+            })
+            .collect();
+        (rows, mine)
+    }
+
+    /// Settings and payments must decide the same writes on the persisted path
+    /// as in memory, wherever the promote boundary falls.
+    #[test]
+    fn promote_agrees_with_replay_on_open_writes_at_every_split() {
+        let (_, root_pk) = keypair();
+        let addr = "zkv1test1";
+        let (rows, mine) = open_database_rows(addr);
+        let audit = replay_audit(
+            rows.iter().map(|r| AuditEntry {
+                mined_height: Some(r.mined_height),
+                timestamp: None,
+                txid: String::new(),
+                text: r.memo_text.clone(),
+                status: WriteStatus::Confirmed,
+                paid: r.paid,
+            }),
+            addr,
+            &root_pk,
+        );
+        assert_eq!(audit.config.unsupported(), vec!["offchain on".to_owned()]);
+
+        for split in 0..=rows.len() {
+            let mut conn = fresh();
+            promote(&mut conn, &rows[..split], addr, &root_pk).unwrap();
+            promote(&mut conn, &rows[split..], addr, &root_pk).unwrap();
+            let seed = load_seed(&conn, SeedKeys::All).unwrap();
+            assert_eq!(seed.config, audit.config, "split {split}");
+            let confirmed: Vec<_> = seed
+                .state
+                .iter()
+                .map(|(k, ks)| (k.as_str(), ks.confirmed.as_deref().unwrap()))
+                .collect();
+            assert_eq!(
+                confirmed,
+                vec![("other", "y"), (mine.as_str(), "3")],
+                "split {split}"
+            );
+            assert_eq!(seed.kv_versions[&mine], 2, "split {split}");
+            assert_eq!(seed.target_versions["config:min_write_zat"], 2);
+        }
+    }
+
+    /// A scoped seed is the full one restricted to its keys, with every
+    /// database-wide fact intact.
+    #[test]
+    fn scoped_seed_is_the_full_seed_restricted_to_its_keys() {
+        let (_, root_pk) = keypair();
+        let addr = "zkv1test1";
+        let (rows, mine) = open_database_rows(addr);
+        let mut conn = fresh();
+        promote(&mut conn, &rows, addr, &root_pk).unwrap();
+        let full = load_seed(&conn, SeedKeys::All).unwrap();
+
+        let wanted: BTreeSet<String> = [mine.as_str(), "config:min_write_zat", "never-written"]
+            .map(str::to_owned)
+            .into();
+        let scoped = load_seed(&conn, SeedKeys::Only(&wanted)).unwrap();
+        assert_eq!(scoped.state.len(), 1);
+        assert_eq!(scoped.state[&mine], full.state[&mine]);
+        assert_eq!(
+            scoped.kv_versions,
+            BTreeMap::from([(mine.clone(), full.kv_versions[&mine])])
+        );
+        assert_eq!(
+            scoped.target_versions,
+            BTreeMap::from([("config:min_write_zat".to_owned(), 2)])
+        );
+        assert_eq!(scoped.init, full.init);
+        assert_eq!(scoped.auth, full.auth);
+        assert_eq!(scoped.config, full.config);
+        assert_eq!(scoped.version, full.version);
+        assert_eq!(scoped.finalized, full.finalized);
+    }
+
     /// A signed VERSION memo for the promote tests.
     fn version_memo_text(sk: &secp256k1::SecretKey, addr: &str, n: u32, flags: &str) -> String {
         op_memo_text(sk, addr, Op::Version, &n.to_string(), Some(flags))
@@ -2836,6 +3137,7 @@ mod tests {
             output_index: 0,
             block_time: None,
             memo_text,
+            paid: 0,
         }
     }
 
@@ -2853,7 +3155,10 @@ mod tests {
         let mut conn = fresh();
         promote(&mut conn, &[promote_row(1, 100, zkv1_init)], addr, &pk).unwrap();
         assert!(
-            matches!(load_seed(&conn).unwrap().init, InitState::Uninitialized),
+            matches!(
+                load_seed(&conn, SeedKeys::All).unwrap().init,
+                InitState::Uninitialized
+            ),
             "a ZKV1 INIT must not initialize a ZKV0 build"
         );
     }
@@ -2869,7 +3174,7 @@ mod tests {
         ];
         promote(&mut conn, &rows, addr, &pk).unwrap();
 
-        let version = load_seed(&conn).unwrap().version;
+        let version = load_seed(&conn, SeedKeys::All).unwrap().version;
         assert_eq!(version.version, 1);
         assert_eq!(version.blocks.to_wire(), "blockwrite");
         // `cached_version`-equivalent read of the meta projection.
@@ -2903,7 +3208,7 @@ mod tests {
             &root_pk,
         )
         .unwrap();
-        assert_eq!(load_seed(&conn).unwrap().version.version, 0);
+        assert_eq!(load_seed(&conn, SeedKeys::All).unwrap().version.version, 0);
 
         // A VERSION signed by a non-owner is dropped too.
         let mut conn = fresh();
@@ -2917,7 +3222,7 @@ mod tests {
             &root_pk,
         )
         .unwrap();
-        assert_eq!(load_seed(&conn).unwrap().version.version, 0);
+        assert_eq!(load_seed(&conn, SeedKeys::All).unwrap().version.version, 0);
     }
 
     #[test]
@@ -2950,7 +3255,7 @@ mod tests {
                 &root_pk,
             )
             .unwrap();
-            let v = load_seed(&conn).unwrap().version;
+            let v = load_seed(&conn, SeedKeys::All).unwrap().version;
             assert_eq!(v.version, 2, "split={split}");
             assert_eq!(v.blocks, BlockSet::all(), "split={split}");
         }

@@ -43,6 +43,13 @@ enum Action {
     Writer(WriterArgs),
     /// Sign a FINALIZE memo (permanently seal the database). Owner-only.
     Finalize,
+    /// Sign a CONFIG memo (change a database setting). Owner-only.
+    Config {
+        /// The setting's name (see `zkv admin config --help`).
+        setting: String,
+        /// The new value; `off` returns the setting to its default.
+        value: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -136,6 +143,9 @@ impl Command {
                     manage_and_print(&name, signer, Op::WriterDel, &pubkey, None, comment)
                 }
             },
+            Action::Config { setting, value } => {
+                manage_and_print(&name, signer, Op::Config, &setting, Some(&value), comment)
+            }
             Action::Finalize => manage_and_print(&name, signer, Op::Finalize, "", None, comment),
         }
     }

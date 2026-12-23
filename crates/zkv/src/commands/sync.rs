@@ -5,7 +5,7 @@ use crate::{
     config::WalletConfig,
     data::resolve_db,
     internal::{
-        state::{load_state, INIT_CONFIRMATIONS},
+        state::{load_state_for, INIT_CONFIRMATIONS},
         sync::read_sync_with_status,
     },
     remote::ConnectionMode,
@@ -97,7 +97,7 @@ impl Command {
         // uninitialized database to finalize). The only side output here is an
         // advisory version-upgrade warning if the database now requires a newer
         // client epoch.
-        let result = load_state(&name, INIT_CONFIRMATIONS, false)?;
+        let result = load_state_for(&name, INIT_CONFIRMATIONS, false, &[])?;
         if let Some(warning) = result.version.upgrade_warning() {
             ui::warn(warning);
         }

@@ -41,15 +41,41 @@ impl AuthRegistry {
         }
     }
 
-    /// Whether a data write may be applied, returning the standardized
-    /// [`DropReason`] when not. Owners may always write. A writer is checked
-    /// against its prefix (when the grant has one), then its capabilities and
-    /// the create-vs-update distinction (judged against `key_exists`, the
-    /// *confirmed* existence of the target key).
+    /// Whether a data write may be applied, and what it must pay to count:
+    /// `Ok(min_zat)`, or the standardized [`DropReason`] when it may not.
     ///
-    /// This is the one place that says what a role may write; every caller
-    /// (replay, the snapshot promote, the write-side pre-check) goes through it.
-    pub fn authorize(&self, w: &DataWrite<'_>) -> Result<(), DropReason> {
+    /// Owners may always write. A writer is checked against its prefix (when
+    /// the grant has one), then its capabilities and the create-vs-update
+    /// distinction (judged against `key_exists`, the *confirmed* existence of
+    /// the target key). Neither ever owes a payment. A write no grant covers is
+    /// still allowed when the database takes open writes and the key is in the
+    /// signer's own section ([`in_own_section`]); that is the one case that must
+    /// carry the database's `min_write_zat`.
+    ///
+    /// This is the one place that says what a signer may write; every caller
+    /// (replay, the snapshot promote, the write-side pre-check) goes through
+    /// it. The callers that judge a real output compare its value to the
+    /// returned minimum in [`decide`].
+    pub fn authorize(&self, w: &DataWrite<'_>, config: &ConfigState) -> Result<u64, DropReason> {
+        let denied = match self.authorize_grant(w) {
+            Ok(()) => return Ok(0),
+            Err(reason) => reason,
+        };
+        if !config.open_namespaces() || !w.op.is_data() {
+            return Err(denied);
+        }
+        if in_own_section(w.signer, w.key) {
+            return Ok(config.min_write_zat());
+        }
+        Err(match denied {
+            DropReason::NoWriteAuthority => DropReason::OutsideOwnSection,
+            granted_but_short => granted_but_short,
+        })
+    }
+
+    /// Whether the signer's own role (owner, or writer with adequate scope)
+    /// covers the write, ignoring open writes.
+    fn authorize_grant(&self, w: &DataWrite<'_>) -> Result<(), DropReason> {
         match self.authority_of(w.signer) {
             Some(Authority::Owner) => Ok(()),
             Some(Authority::Writer(scope)) => {
@@ -74,8 +100,8 @@ impl AuthRegistry {
 
     /// Boolean shorthand for [`AuthRegistry::authorize`], for hot-path callers
     /// (the write-side pre-check) that don't need the reason.
-    pub fn may_write(&self, w: &DataWrite<'_>) -> bool {
-        self.authorize(w).is_ok()
+    pub fn may_write(&self, w: &DataWrite<'_>, config: &ConfigState) -> bool {
+        self.authorize(w, config).is_ok()
     }
 
     /// Promote `pubkey_bech32` to owner. Clears any prior writer scope: an owner

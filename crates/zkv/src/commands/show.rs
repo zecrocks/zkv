@@ -8,10 +8,10 @@ use crate::{
     data::{db_dir, get_db_paths, open_wallet_db, resolve_db},
     internal::{
         protocol::{
-            encode_zkv_addr, pubkey_bech32, ua_request_for_pool, zkv_verifying_pubkey, InitState,
-            MAX_DB_VERSION,
+            encode_zkv_addr, pubkey_bech32, ua_request_for_pool, zkv_verifying_pubkey, ConfigState,
+            InitState, MAX_DB_VERSION,
         },
-        state::{load_state, INIT_CONFIRMATIONS},
+        state::{load_state_for, INIT_CONFIRMATIONS},
         sync::{read_sync_with_status, NEAR_TIP_TOLERANCE},
     },
     ui,
@@ -38,7 +38,7 @@ impl Command {
         // diagnostic view: skip the network round-trip and show what the local
         // cache already knows. We still sync while the INIT is unconfirmed (or
         // unknown), and `--offline` always skips.
-        let cached_initialized = load_state(&name, INIT_CONFIRMATIONS, false)
+        let cached_initialized = load_state_for(&name, INIT_CONFIRMATIONS, false, &[])
             .map(|r| matches!(r.init, InitState::Initialized))
             .unwrap_or(false);
         if !self.offline && !cached_initialized && !crate::commands::blocksync_skip(&name)? {
@@ -103,8 +103,8 @@ impl Command {
         // Init + version status: surface whether the on-chain INIT has been
         // observed and whether the database has moved to a newer protocol epoch.
         // `show` is diagnostic, so a version block is *reported*, never fatal.
-        let (init_label, version_line, version_warning) =
-            match load_state(&name, INIT_CONFIRMATIONS, false) {
+        let (init_label, version_line, version_warning, settings) =
+            match load_state_for(&name, INIT_CONFIRMATIONS, false, &[]) {
                 Ok(result) => {
                     let init_label = match result.init {
                         InitState::Initialized => "initialized".to_owned(),
@@ -124,14 +124,22 @@ impl Command {
                     } else {
                         format!("{} (client supports up to {MAX_DB_VERSION})", v.version)
                     };
-                    (init_label, version_line, v.upgrade_warning())
+                    (init_label, version_line, v.upgrade_warning(), result.config)
                 }
                 // Pre-sync or DB-state errors shouldn't break `show`; fall back
                 // to "unknown" so the rest of the output still renders.
-                Err(_) => ("unknown".to_owned(), "unknown".to_owned(), None),
+                Err(_) => (
+                    "unknown".to_owned(),
+                    "unknown".to_owned(),
+                    None,
+                    ConfigState::default(),
+                ),
             };
         println!("Status:      {init_label}");
         println!("Version:     {version_line}");
+        for (setting, value) in settings.entries() {
+            println!("Setting:     {setting} {value}");
+        }
         if let Some(warning) = version_warning {
             ui::warn(warning);
         }

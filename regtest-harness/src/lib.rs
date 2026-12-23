@@ -685,7 +685,22 @@ impl Funder {
     /// address), returning the txid once the transaction is broadcast (not
     /// mined).
     pub async fn send(&self, to_address: &str, zatoshis: u64) -> Result<String> {
-        let output = json!({ "address": to_address, "amount": zec_str(zatoshis) });
+        self.send_with_memo(to_address, zatoshis, None).await
+    }
+
+    /// [`Funder::send`] with a text memo on the output, the way a user relays a
+    /// memo printed by `zkv sign` from any wallet.
+    pub async fn send_with_memo(
+        &self,
+        to_address: &str,
+        zatoshis: u64,
+        memo: Option<&str>,
+    ) -> Result<String> {
+        let mut output = json!({ "address": to_address, "amount": zec_str(zatoshis) });
+        if let Some(memo) = memo {
+            let hex: String = memo.bytes().map(|b| format!("{b:02x}")).collect();
+            output["memo"] = Value::String(hex);
+        }
         let opid = self
             .call_str("z_sendmany", json!([self.source_ua, [output]]))
             .await
@@ -1477,9 +1492,19 @@ impl FundedStack {
     /// spendability: block by block until it confirms, then the rest of
     /// [`FUNDING_CONFIRMATIONS`].
     pub async fn fund(&self, funding_ua: &str, zats: u64) -> Result<()> {
+        self.fund_with_memo(funding_ua, zats, None).await
+    }
+
+    /// [`FundedStack::fund`] with a text memo on the payment.
+    pub async fn fund_with_memo(
+        &self,
+        funding_ua: &str,
+        zats: u64,
+        memo: Option<&str>,
+    ) -> Result<()> {
         let txid = self
             .funder
-            .send(funding_ua, zats)
+            .send_with_memo(funding_ua, zats, memo)
             .await
             .context("fund the zkv wallet")?;
         self.funder

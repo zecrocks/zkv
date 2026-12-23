@@ -134,9 +134,9 @@ impl Command {
         if !self.offline && !crate::commands::blocksync_skip(&name)? {
             database.sync().await?;
         }
-        crate::commands::gate_read(&database.version(self.confirmations)?, &name)?;
-
         let state = database.read(self.confirmations)?;
+        crate::commands::gate_read(&state, &name)?;
+
         let receiver = database.receiver()?;
         let root = database.signer()?;
         Ok(protocol::verify_memo(memo, &receiver, &root, &state).map_err(VerifyFail::Reject))
@@ -226,6 +226,7 @@ fn key_label(op: Op) -> &'static str {
         Op::Init => "Address",
         Op::OwnerAdd | Op::OwnerDel | Op::WriterAdd | Op::WriterDel => "Target",
         Op::Version => "Version",
+        Op::Config => "Setting",
         _ => "Key",
     }
 }
@@ -290,6 +291,13 @@ fn report_imported(v: &MemoVerification) {
     match &v.outcome {
         Some(RowOutcome::Applied) => {
             ui::success("Authorized and in order: this write would be applied");
+            if v.required_zat > 0 {
+                ui::warn(format!(
+                    "This is an open write: it only counts if its output pays the database at \
+                     least {} zatoshi, which the memo text cannot show",
+                    v.required_zat
+                ));
+            }
         }
         Some(RowOutcome::Dropped(reason)) => {
             ui::failure(format!("Would be rejected: {reason}"));
@@ -332,6 +340,10 @@ struct VerifyJson<'a> {
     /// Present only in `imported` mode when the write would be dropped: why.
     #[serde(skip_serializing_if = "Option::is_none")]
     rejected_reason: Option<String>,
+    /// Present only when `applied` depends on it: the zatoshi the output
+    /// carrying this memo has to pay the database, which the text cannot show.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required_zat: Option<u64>,
 }
 
 /// Print the stable machine-readable shape on stdout.
@@ -357,6 +369,7 @@ fn print_json(v: &MemoVerification, imported: bool) {
         is_root: v.is_root,
         applied,
         rejected_reason,
+        required_zat: (v.required_zat > 0).then_some(v.required_zat),
     };
     match serde_json::to_string(&json) {
         Ok(s) => println!("{s}"),

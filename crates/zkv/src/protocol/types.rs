@@ -93,6 +93,12 @@ pub enum Op {
     /// [`VersionState`] during replay; the transition is gated one-step-up /
     /// free-down by [`VersionState::apply_version`].
     Version,
+    /// Change one database setting. Owner-only. Wire `key` is the setting's
+    /// name and `value` the rest of the line (`off` returns any setting to its
+    /// default). Takes effect once confirmed, for the writes after it in chain
+    /// order. See [`Setting`] for the settings and [`ConfigState`] for how a
+    /// reader treats one it does not know.
+    Config,
 }
 
 impl Op {
@@ -108,6 +114,7 @@ impl Op {
             Op::WriterDel => "WRITERDEL",
             Op::Finalize => "FINALIZE",
             Op::Version => "VERSION",
+            Op::Config => "CONFIG",
         }
     }
 
@@ -123,17 +130,19 @@ impl Op {
             "WRITERDEL" => Some(Op::WriterDel),
             "FINALIZE" => Some(Op::Finalize),
             "VERSION" => Some(Op::Version),
+            "CONFIG" => Some(Op::Config),
             _ => None,
         }
     }
 
     /// True for the owner-only ops that are not per-key data writes:
-    /// the registry-management ops (`OWNER*`/`WRITER*`) plus `FINALIZE`.
+    /// the registry-management ops (`OWNER*`/`WRITER*`) plus `CONFIG` and
+    /// `FINALIZE`.
     /// These are honored only when signed by a current owner.
     pub fn is_management(self) -> bool {
         matches!(
             self,
-            Op::OwnerAdd | Op::OwnerDel | Op::WriterAdd | Op::WriterDel | Op::Finalize
+            Op::OwnerAdd | Op::OwnerDel | Op::WriterAdd | Op::WriterDel | Op::Config | Op::Finalize
         )
     }
 
@@ -144,7 +153,7 @@ impl Op {
 
     /// True for ops whose signing domain folds in a replay-protection version
     /// (per-key for data ops, per-target for the `OWNER*`/`WRITER*` management
-    /// ops). `INIT`/`VERSION`/`FINALIZE` bind only the receiver, so they are not
+    /// ops, per-setting for `CONFIG`). `INIT`/`VERSION`/`FINALIZE` bind only the receiver, so they are not
     /// version-CAS'd (FINALIZE is a one-way latch, so it needs no per-target
     /// sequence even though it is an owner-only management op).
     pub fn is_versioned(self) -> bool {
@@ -157,6 +166,7 @@ impl Op {
                 | Op::OwnerDel
                 | Op::WriterAdd
                 | Op::WriterDel
+                | Op::Config
         )
     }
 
@@ -499,6 +509,8 @@ pub enum MemoFormat {
     MissingScope,
     /// A `VERSION` carried no block-flags token.
     MissingVersionFlag,
+    /// A `CONFIG` carried no value.
+    MissingConfigValue,
     /// No signature line / the memo is too short to hold a signature.
     MissingSignature,
     /// The signature region is present but not 130 hex characters.
@@ -528,6 +540,7 @@ impl fmt::Display for MemoFormat {
             MemoFormat::MissingValue => write!(f, "SET requires a non-empty value"),
             MemoFormat::MissingScope => write!(f, "WRITERADD requires a scope"),
             MemoFormat::MissingVersionFlag => write!(f, "VERSION requires block flags"),
+            MemoFormat::MissingConfigValue => write!(f, "CONFIG requires a value"),
             MemoFormat::MissingSignature => write!(f, "missing signature"),
             MemoFormat::BadSignatureFraming => write!(f, "signature not 130 hex chars"),
             MemoFormat::SetlNonNumericLength => write!(f, "SETL length is not a number"),
@@ -581,6 +594,12 @@ pub enum DropReason {
     NotInitialized,
     /// A data op whose signer holds neither owner nor writer authority.
     NoWriteAuthority,
+    /// A data op by a signer without a grant, in a database that takes open
+    /// writes, on a key outside that signer's own `~<zkvid>/` section.
+    OutsideOwnSection,
+    /// An open write whose output paid less than the database's
+    /// `min_write_zat`, in zatoshi.
+    Underpaid { paid: u64, required: u64 },
     /// A **version-CAS miss**: the sequence the writer referenced (the `[seq]`
     /// prefix on the signature line) is outside the entity's accepted window
     /// `current ..= current + `[`VERSION_WINDOW`]. A `seq < current` is a stale
@@ -597,7 +616,7 @@ pub enum DropReason {
     OutOfScope { capability: Capability },
     /// A data op on a key outside the writer's prefix.
     OutOfPrefix,
-    /// A management op (`OWNER*`/`WRITER*`) not signed by a current owner.
+    /// A management op (`OWNER*`/`WRITER*`/`CONFIG`) not signed by a current owner.
     NotOwner,
     /// An `OWNERDEL` that would remove the last remaining owner.
     LastOwnerProtected,
@@ -661,6 +680,13 @@ impl fmt::Display for DropReason {
             DropReason::DuplicateInit => write!(f, "database already initialized"),
             DropReason::NotInitialized => write!(f, "database not initialized"),
             DropReason::NoWriteAuthority => write!(f, "signer has no write authority"),
+            DropReason::OutsideOwnSection => {
+                write!(f, "key is outside the signer's own section (~<zkvid>/)")
+            }
+            DropReason::Underpaid { paid, required } => write!(
+                f,
+                "write paid {paid} zatoshi, below the required {required}"
+            ),
             DropReason::StaleVersion => {
                 write!(f, "stale-version replay of an already-honored write")
             }

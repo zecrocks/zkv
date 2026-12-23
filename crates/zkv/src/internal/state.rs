@@ -10,7 +10,7 @@
 //! batch is written into the snapshot in one transaction; the live tail
 //! flows through [`replay_with_seed`] on top of the snapshot's seed.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusqlite::{named_params, Connection, OptionalExtension};
 use zcash_client_backend::data_api::WalletRead;
@@ -25,12 +25,12 @@ use crate::{
         account::account_keys,
         pending,
         protocol::{
-            history_entry_folding, history_entry_from_memo, parse_text_memo,
+            history_entry_folding, history_entry_from_memo, management_counter, parse_text_memo,
             render_memo_with_comment, replay_audit, replay_with_seed, AuditEntry, AuditResult,
-            HistoryEntry, HistoryResult, HistoryStatus, InitState, Op, ReplayResult, VersionState,
-            WriteStatus,
+            HistoryEntry, HistoryResult, HistoryStatus, InitState, Op, ReplayEntry, ReplayResult,
+            VersionState, WriteStatus,
         },
-        snapshot::{self, PromoteRow, SAFE_DEPTH},
+        snapshot::{self, PromoteRow, SeedKeys, SAFE_DEPTH},
     },
 };
 
@@ -45,6 +45,8 @@ struct DecodedRow {
     from_uuid: Option<Vec<u8>>,
     txid: Vec<u8>,
     output_index: u32,
+    /// Value (zatoshi) of the output that carried the memo.
+    value: u64,
 }
 
 /// The `v_tx_outputs.output_pool` codes for a database's shielded pool,
@@ -164,7 +166,8 @@ fn scan_memos_sql(pool: ShieldedPool) -> String {
                 b.time AS block_time,
                 fa.uuid AS from_account_uuid,
                 t.txid AS txid,
-                n.output_index AS output_index
+                n.output_index AS output_index,
+                n.value AS value
          FROM ({received}) n
          JOIN accounts acct ON acct.id = n.account_id
          JOIN transactions t ON t.id_tx = n.transaction_id
@@ -247,6 +250,7 @@ fn scan_memos_past_watermark(
                 let txid_bytes: Option<Vec<u8>> = row.get("txid")?;
                 let from_uuid: Option<Vec<u8>> = row.get("from_account_uuid")?;
                 let output_index: u32 = row.get("output_index")?;
+                let value: i64 = row.get("value")?;
 
                 let Some(memo_bytes) = bytes else {
                     return Ok(None);
@@ -265,6 +269,7 @@ fn scan_memos_past_watermark(
                     from_uuid,
                     txid: txid_bytes.unwrap_or_default(),
                     output_index,
+                    value: u64::try_from(value).unwrap_or(0),
                 }))
             },
         )?
@@ -446,7 +451,39 @@ fn promote_cutoff(tip: u32, fully_scanned: u32, unenhanced_from: Option<u32>) ->
 /// confirmed; self-sent memos below this threshold still surface as
 /// `Confirming` / `Initializing`.
 pub fn load_state(db_name: &str, min_confs: u32, strict: bool) -> anyhow::Result<ReplayResult> {
-    Ok(load_state_with_height(db_name, min_confs, strict)?.0)
+    Ok(load_state_with_height(db_name, min_confs, strict, None)?.0)
+}
+
+/// [`load_state`] for a caller that asks about particular `keys` rather than
+/// the whole database: the per-key maps of the result (`state`, `kv_versions`,
+/// `target_versions`) hold those keys and whatever the recent tail touched, and
+/// **say nothing about any other key**. Everything database-wide (init state,
+/// registry, settings, version, finalized) is complete, so an empty `keys` is
+/// the way to ask only about those.
+///
+/// A `keys` entry is a data key, or a `management_counter` id.
+pub fn load_state_for(
+    db_name: &str,
+    min_confs: u32,
+    strict: bool,
+    keys: &[&str],
+) -> anyhow::Result<ReplayResult> {
+    Ok(load_state_with_height(db_name, min_confs, strict, Some(keys))?.0)
+}
+
+/// The snapshot entries that replaying `memos` reads or changes: each data
+/// write's key, and each management op's counter.
+fn touched_ids<'a>(memos: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+    memos
+        .filter_map(parse_text_memo)
+        .map(|cmd| {
+            if cmd.op.is_data() {
+                cmd.key
+            } else {
+                management_counter(cmd.op, &cmd.key)
+            }
+        })
+        .collect()
 }
 
 /// Like [`load_state`], but also returns the chain height the local wallet
@@ -454,11 +491,13 @@ pub fn load_state(db_name: &str, min_confs: u32, strict: bool) -> anyhow::Result
 /// means the wallet has never synced). The facade
 /// ([`crate::db::Database::read_at`]) uses this to bundle a freshness signal
 /// into a read in one wallet-DB pass, so the height can't drift from the
-/// state between two separate queries.
+/// state between two separate queries. `keys_wanted` narrows the per-key part of
+/// the result as [`load_state_for`] describes; `None` loads every key.
 pub fn load_state_with_height(
     db_name: &str,
     min_confs: u32,
     strict: bool,
+    keys_wanted: Option<&[&str]>,
 ) -> anyhow::Result<(ReplayResult, u32)> {
     let cfg = WalletConfig::read(db_name)?;
     let keys = account_keys(&cfg, db_name)?;
@@ -574,7 +613,7 @@ pub fn load_state_with_height(
         }
     }
     let mut promotable: Vec<PromoteRow> = Vec::new();
-    let mut tail: Vec<(String, WriteStatus, String, Option<u32>)> = Vec::new();
+    let mut tail: Vec<ReplayEntry> = Vec::new();
     for row in decoded {
         let DecodedRow {
             text,
@@ -583,6 +622,7 @@ pub fn load_state_with_height(
             from_uuid,
             txid: txid_bytes,
             output_index,
+            value: paid,
         } = row;
         let is_mempool = mined_height.is_none_or(|h| h <= 0);
         let mined_u32 = mined_height
@@ -600,6 +640,7 @@ pub fn load_state_with_height(
                     output_index,
                     block_time: block_time_u32,
                     memo_text: text,
+                    paid,
                 });
                 continue;
             }
@@ -639,7 +680,13 @@ pub fn load_state_with_height(
         };
         // Match `pay()`'s return format (conventional display order, not
         // the storage byte order in the BLOB).
-        tail.push((text, status, txid_hex(&txid_bytes), block_time_u32));
+        tail.push(ReplayEntry {
+            text,
+            status,
+            txid: txid_hex(&txid_bytes),
+            block_time: block_time_u32,
+            paid,
+        });
     }
 
     // Apply promotable batch to the snapshot in one transaction, then
@@ -647,7 +694,14 @@ pub fn load_state_with_height(
     if !promotable.is_empty() {
         snapshot::promote(&mut snap, &promotable, &receiver_hex, &pk)?;
     }
-    let seed = snapshot::load_seed(&snap)?;
+    let seed = match keys_wanted {
+        None => snapshot::load_seed(&snap, SeedKeys::All)?,
+        Some(wanted) => {
+            let mut ids = touched_ids(tail.iter().map(|e| e.text.as_str()));
+            ids.extend(wanted.iter().map(|k| (*k).to_owned()));
+            snapshot::load_seed(&snap, SeedKeys::Only(&ids))?
+        }
+    };
     drop(snap);
 
     let replay = replay_with_seed(tail, Some(seed), &receiver_hex, &pk, strict)?;
@@ -742,14 +796,6 @@ pub fn load_history_page(
     }
     let watermark = snapshot::read_watermark(&snap)?;
 
-    // Seed the authorization registry / init flag / confirmed key-state from
-    // the snapshot, then fold the live tail on top in chain order (below) so
-    // each tail write is attributed to its real signer and `verified` reflects
-    // authorization in a multi-signer database, exactly mirroring the read
-    // path's `replay_with_seed`. `decoded` is ordered oldest-first, so the fold
-    // runs in chain order before the newest-first display sort.
-    let mut seed = snapshot::load_seed(&snap)?;
-
     // ---- LIVE: tail past the watermark + pending.toml (small) ----
     let conn = Connection::open(&db_data_path)?;
     crate::data::configure_sqlite(&conn)?;
@@ -760,6 +806,16 @@ pub fn load_history_page(
         &watermark,
         cfg.pool,
     )?;
+    // Seed the authorization registry / init flag / confirmed key-state from
+    // the snapshot, then fold the live tail on top in chain order (below) so
+    // each tail write is attributed to its real signer and `verified` reflects
+    // authorization in a multi-signer database, exactly mirroring the read
+    // path's `replay_with_seed`. `decoded` is ordered oldest-first, so the fold
+    // runs in chain order before the newest-first display sort. Only the keys
+    // the tail touches are needed: the deep rows further down were judged when
+    // they were promoted.
+    let ids = touched_ids(decoded.iter().map(|r| r.text.as_str()));
+    let mut seed = snapshot::load_seed(&snap, SeedKeys::Only(&ids))?;
     let mut live: Vec<HistoryEntry> = Vec::new();
     for row in decoded {
         let DecodedRow {
@@ -769,6 +825,7 @@ pub fn load_history_page(
             from_uuid,
             txid: txid_bytes,
             output_index,
+            value: paid,
         } = row;
         let is_mempool = mined_height.is_none_or(|h| h <= 0);
         let mined_u32 = mined_height
@@ -828,14 +885,10 @@ pub fn load_history_page(
             timestamp,
             txid_hex(&txid_bytes),
             output_index,
+            paid,
             status,
             &write_status,
-            &mut seed.init,
-            &mut seed.auth,
-            &mut seed.finalized,
-            &mut seed.state,
-            &mut seed.kv_versions,
-            &mut seed.target_versions,
+            &mut seed,
         ) {
             if key_matches(&entry.key, filter) {
                 live.push(entry);
@@ -1147,6 +1200,7 @@ pub fn load_audit(db_name: &str, min_confs: u32) -> anyhow::Result<AuditResult> 
             txid: txid_hex(&row.txid),
             text: row.text,
             status,
+            paid: row.value,
         });
     }
 
@@ -1527,7 +1581,8 @@ mod differential {
             .join(", ");
         format!(
             "SELECT v.memo AS memo,
-                    t.mined_height, t.block_time, v.from_account_uuid, v.txid, v.output_index
+                    t.mined_height, t.block_time, v.from_account_uuid, v.txid, v.output_index,
+                    v.value
              FROM v_tx_outputs v
              JOIN v_transactions t ON t.txid = v.txid AND t.account_uuid = v.to_account_uuid
              WHERE v.to_account_uuid = :account_uuid
@@ -1554,6 +1609,7 @@ mod differential {
         Option<Vec<u8>>,
         Vec<u8>,
         i64,
+        i64,
     );
 
     fn run_scan(conn: &Connection, sql: &str, wm: &snapshot::Watermark) -> Vec<ScanRow> {
@@ -1574,6 +1630,7 @@ mod differential {
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             },
         )
@@ -1804,6 +1861,10 @@ mod differential {
         assert_eq!(rows[0].3.as_deref(), Some(&US[..]));
         assert_eq!(rows[2].3.as_deref(), Some(&US[..]));
         assert_eq!(rows[3].3, None);
+        // Each row carries its own output's value (the fixture numbers the notes
+        // from 100_001), which is what an open write is judged on.
+        assert_eq!(rows[2].6, 100_001);
+        assert_eq!(rows[3].6, 100_002);
         // Another account's note, another pool's note, the unenhanced row and
         // the memo-less receive are all absent.
         assert!(!memos.contains(&Some("them".into())));

@@ -20,11 +20,12 @@ use crate::{
         account::{account_keys, signing_key},
         pending::{self, PendingEntry},
         protocol::{
-            bind_comment, build_init_memo, build_memo_with_comment, parse_pubkey, pubkey_bech32,
-            sign_command, signed_init_payload, signed_payload, signing_domain, DataWrite,
-            InitState, Op, PendingOp, ReplayResult, VersionState,
+            bind_comment, build_init_memo, build_memo_with_comment, management_counter,
+            own_section, parse_pubkey, pubkey_bech32, sign_command, signed_init_payload,
+            signed_payload, signing_domain, ConfigState, DataWrite, DropReason, InitState, Op,
+            PendingOp, ReplayResult, Setting, VersionState, CONFIG_OFF,
         },
-        state::{load_state, INIT_CONFIRMATIONS},
+        state::{load_state_for, INIT_CONFIRMATIONS},
     },
     ui::format_zec,
 };
@@ -43,7 +44,14 @@ pub enum WriteError {
     WatchOnly { db: String },
     /// The signing key isn't authorized for this data op on this key.
     UnauthorizedData { op: String, key: String },
-    /// A management op (`OWNER*`/`WRITER*`/`VERSION`) was attempted by a non-owner.
+    /// The database takes open writes, but only under the signer's own section,
+    /// and the signing key holds no grant that covers this key.
+    OutsideOwnSection { key: String, section: String },
+    /// The database has settings in force that this build does not know, so it
+    /// cannot tell which writes readers would honor.
+    UnsupportedConfig { settings: Vec<String> },
+    /// A management op (`OWNER*`/`WRITER*`/`CONFIG`/`VERSION`) was attempted by a
+    /// non-owner.
     OwnerOnly { op: String },
     /// No `INIT` memo has been broadcast yet.
     NotInitialized { db: String },
@@ -74,6 +82,17 @@ impl std::fmt::Display for WriteError {
                 f,
                 "the signing key is not authorized to {op} {key:?} \
                  (no owner/writer entry, or out of scope)",
+            ),
+            WriteError::OutsideOwnSection { key, section } => write!(
+                f,
+                "the signing key is not authorized to write {key:?}; this database takes open \
+                 writes only in the signer's own section, i.e. keys like \"{section}<name>\"",
+            ),
+            WriteError::UnsupportedConfig { settings } => write!(
+                f,
+                "this database uses settings this build does not support ({}); update zkv to \
+                 the latest version",
+                settings.join(", "),
             ),
             WriteError::OwnerOnly { op } => write!(
                 f,
@@ -150,6 +169,10 @@ pub struct PreparedWrite {
     pub zkv_addr: String,
     pub recipient_ua: String,
     pub memo_text: String,
+    /// What the output carrying the memo pays the database's address, in
+    /// zatoshi. Zero for everything but an open write to a database that sets
+    /// `min_write_zat`.
+    pub pay_zat: u64,
     pub request: TransactionRequest,
 }
 
@@ -252,21 +275,46 @@ fn inflight_count(db_name: &str, result: &ReplayResult, key: &str, ops: &[&str])
 
 /// Data ops that share the per-key replay-protection version.
 const DATA_OPS: &[&str] = &["SET", "SETL", "DEL"];
-/// Management ops that share the per-target replay-protection version.
-const MGMT_OPS: &[&str] = &["OWNERADD", "OWNERDEL", "WRITERADD", "WRITERDEL"];
+/// Management ops that share the per-target (or, for `CONFIG`, per-setting)
+/// replay-protection version.
+const MGMT_OPS: &[&str] = &["OWNERADD", "OWNERDEL", "WRITERADD", "WRITERDEL", "CONFIG"];
 
-/// Build a single zero-value memo output (the unit of a zkv write). Shared by
+/// The authorization pre-check: refuse to broadcast a data write that readers
+/// would drop, and return what the write has to pay (zatoshi) for them to
+/// honor it. See [`AuthRegistry::authorize`](crate::internal::protocol::AuthRegistry::authorize).
+fn required_payment(result: &ReplayResult, write: &DataWrite<'_>) -> anyhow::Result<u64> {
+    result
+        .auth
+        .authorize(write, &result.config)
+        .map_err(|reason| {
+            match reason {
+                DropReason::OutsideOwnSection => WriteError::OutsideOwnSection {
+                    key: write.key.to_owned(),
+                    section: own_section(write.signer),
+                },
+                _ => WriteError::UnauthorizedData {
+                    op: write.op.as_str().to_owned(),
+                    key: write.key.to_owned(),
+                },
+            }
+            .into()
+        })
+}
+
+/// Build a single memo output (the unit of a zkv write), paying `value` zatoshi
+/// to the database's address. Shared by
 /// the single-write path ([`build_request`]) and the batch path
 /// ([`prepare_batch`]), which collects many of these into one request.
-fn build_payment(recipient_ua: &str, memo_text: &str, value: Zatoshis) -> anyhow::Result<Payment> {
+fn build_payment(recipient_ua: &str, memo_text: &str, pay_zat: u64) -> anyhow::Result<Payment> {
     let recipient =
         ZcashAddress::from_str(recipient_ua).map_err(|e| anyhow!("bad recipient UA: {e}"))?;
+    let value = Zatoshis::from_u64(pay_zat).map_err(|e| anyhow!("bad payment amount: {e}"))?;
     Payment::new(
         recipient,
         // An ordinary write is memo-only: a zero-value shielded output (in the
         // database's pool). Zcash imposes no dust threshold on shielded
-        // outputs, so the tx only ever costs the fee. The value is a parameter
-        // so a write that must carry ZEC to the database can say so.
+        // outputs, so the tx only ever costs the fee. An open write is the
+        // exception: it pays the database's `min_write_zat` here.
         Some(value),
         Some(MemoBytes::from(Memo::from_str(memo_text)?)),
         None,
@@ -276,8 +324,12 @@ fn build_payment(recipient_ua: &str, memo_text: &str, value: Zatoshis) -> anyhow
     .map_err(|e| anyhow!("failed to build payment: {e}"))
 }
 
-fn build_request(recipient_ua: &str, memo_text: &str) -> anyhow::Result<TransactionRequest> {
-    let payment = build_payment(recipient_ua, memo_text, Zatoshis::ZERO)?;
+fn build_request(
+    recipient_ua: &str,
+    memo_text: &str,
+    pay_zat: u64,
+) -> anyhow::Result<TransactionRequest> {
+    let payment = build_payment(recipient_ua, memo_text, pay_zat)?;
     TransactionRequest::new(vec![payment]).map_err(|e| anyhow!("bad tx request: {e}"))
 }
 
@@ -296,15 +348,13 @@ pub fn prepare(
     // Refuse writes until INIT has reached the write threshold. Readers will
     // silently drop pre-INIT writes anyway (per the replay rules); failing
     // fast here saves the user a wasted tx fee.
-    let result = load_state(db_name, INIT_CONFIRMATIONS, false)?;
+    let result = load_state_for(db_name, INIT_CONFIRMATIONS, false, &[key])?;
     ensure_initialized(db_name, &result.init)?;
     ensure_not_finalized(db_name, result.finalized)?;
     ensure_client_supported(&result.version)?;
+    ensure_config_supported(&result.config)?;
 
     let mut prep = prepare_common(db_name, signer)?;
-    // Authorization pre-check: refuse to broadcast a data write that readers
-    // would drop. Owners may write anything; writers are gated by scope and
-    // the create-vs-update distinction (judged against confirmed state).
     let signer_hex = pubkey_bech32(&crate::internal::protocol::pubkey_of(&prep.sk));
     let key_exists = result
         .state
@@ -316,12 +366,7 @@ pub fn prepare(
         key,
         key_exists,
     };
-    if !result.auth.may_write(&write) {
-        anyhow::bail!(WriteError::UnauthorizedData {
-            op: op.as_str().to_owned(),
-            key: key.to_owned(),
-        });
-    }
+    let pay_zat = required_payment(&result, &write)?;
 
     // Sign over the receiver-bound, version-stamped domain. The version is the
     // confirmed per-key count plus this client's own in-flight writes to `key`,
@@ -343,11 +388,12 @@ pub fn prepare(
         Memo::Text(t) => t.to_string(),
         _ => unreachable!("we just built a text memo"),
     };
-    let request = build_request(&prep.recipient_ua, &memo_text)?;
+    let request = build_request(&prep.recipient_ua, &memo_text, pay_zat)?;
     Ok(PreparedWrite {
         zkv_addr: prep.zkv_addr,
         recipient_ua: prep.recipient_ua,
         memo_text,
+        pay_zat,
         request,
     })
 }
@@ -422,7 +468,7 @@ fn sequence_versions(
     plan
 }
 
-/// A prepared batch write: one [`TransactionRequest`] carrying N zero-value memo
+/// A prepared batch write: one [`TransactionRequest`] carrying N memo
 /// outputs (one per op), plus the per-op memo texts so the broadcaster can
 /// record one `pending.toml` row per op (all sharing the one txid).
 pub struct PreparedBatch {
@@ -448,10 +494,12 @@ pub fn prepare_batch(
         anyhow::bail!("empty batch: nothing to write");
     }
 
-    let result = load_state(db_name, INIT_CONFIRMATIONS, false)?;
+    let keys: Vec<&str> = ops.iter().map(|i| i.key).collect();
+    let result = load_state_for(db_name, INIT_CONFIRMATIONS, false, &keys)?;
     ensure_initialized(db_name, &result.init)?;
     ensure_not_finalized(db_name, result.finalized)?;
     ensure_client_supported(&result.version)?;
+    ensure_config_supported(&result.config)?;
 
     let mut prep = prepare_common(db_name, signer)?;
     let signer_hex = pubkey_bech32(&crate::internal::protocol::pubkey_of(&prep.sk));
@@ -495,12 +543,9 @@ pub fn prepare_batch(
             key: &item.key,
             key_exists: item.key_exists,
         };
-        if !result.auth.may_write(&write) {
-            anyhow::bail!(WriteError::UnauthorizedData {
-                op: item.op.as_str().to_owned(),
-                key: item.key.clone(),
-            });
-        }
+        // Readers judge each memo on its own output, so every open write in the
+        // batch pays the minimum itself.
+        let pay_zat = required_payment(&result, &write)?;
         let domain = bind_comment(
             &signing_domain(&prep.receiver_hex, item.op, item.version),
             item.comment.as_deref(),
@@ -519,11 +564,7 @@ pub fn prepare_batch(
             Memo::Text(t) => t.to_string(),
             _ => unreachable!("we just built a text memo"),
         };
-        payments.push(build_payment(
-            &prep.recipient_ua,
-            &memo_text,
-            Zatoshis::ZERO,
-        )?);
+        payments.push(build_payment(&prep.recipient_ua, &memo_text, pay_zat)?);
         memo_texts.push(memo_text);
         plan_ops.push((item.op, item.key, item.value));
     }
@@ -541,24 +582,54 @@ pub fn prepare_batch(
     })
 }
 
-/// Sign + build an owner/writer management memo (`OWNERADD`/`OWNERDEL`/
-/// `WRITERADD`/`WRITERDEL`). `target` is the affected pubkey (`zkvid1…` or
-/// hex); `scope` is the capability string for `WRITERADD` (ignored
-/// otherwise). Bails if the database isn't initialized or this signing key is
+/// Sign + build an owner-only management memo (`OWNERADD`/`OWNERDEL`/
+/// `WRITERADD`/`WRITERDEL`/`CONFIG`/`FINALIZE`). `target` is the affected pubkey
+/// (`zkvid1…` or hex), or the setting's name for `CONFIG`; `arg` is the
+/// capability string for `WRITERADD` or the setting's value for `CONFIG`
+/// (ignored otherwise). Bails if the database isn't initialized or this signing key is
 /// not a current owner. Does NOT broadcast.
 pub fn prepare_management(
     db_name: &str,
     signer: Option<&str>,
     op: Op,
     target: &str,
-    scope: Option<&str>,
+    arg: Option<&str>,
     comment: Option<&str>,
 ) -> anyhow::Result<PreparedWrite> {
     debug_assert!(op.is_management(), "prepare_management on a non-mgmt op");
-    let result = load_state(db_name, INIT_CONFIRMATIONS, false)?;
+    // Accept a pubkey target as either the canonical `zkvid1…` Bech32m form or
+    // raw compressed/uncompressed hex, and normalize to the canonical form. This
+    // is the one place CLI/GUI input crosses into the protocol; the wire memo,
+    // the signed payload, and the authorization registry all key on the
+    // canonical string (`pubkey_bech32`), so we pin it here and use it for
+    // everything downstream. Normalizing also means we never broadcast a memo
+    // that replay would silently drop as an unparseable target. FINALIZE carries
+    // no target and CONFIG names a setting, so there's nothing to parse there.
+    let target_str = match op {
+        Op::Finalize => String::new(),
+        Op::Config => target.to_owned(),
+        _ => {
+            let target_pk = parse_pubkey(target).ok_or_else(|| {
+                anyhow!(
+                    "target {target:?} is not a valid pubkey (expected a zkvid1… key or \
+                     compressed hex)"
+                )
+            })?;
+            pubkey_bech32(&target_pk)
+        }
+    };
+    let counter = management_counter(op, &target_str);
+    let result = load_state_for(db_name, INIT_CONFIRMATIONS, false, &[&counter])?;
     ensure_initialized(db_name, &result.init)?;
     ensure_not_finalized(db_name, result.finalized)?;
     ensure_client_supported(&result.version)?;
+    // CONFIG itself stays possible under a setting this build does not know:
+    // turning that setting off is how an owner recovers.
+    if op == Op::Config {
+        validate_setting(&result.config, &target_str, arg)?;
+    } else {
+        ensure_config_supported(&result.config)?;
+    }
 
     let mut prep = prepare_common(db_name, signer)?;
     let signer_hex = pubkey_bech32(&crate::internal::protocol::pubkey_of(&prep.sk));
@@ -567,26 +638,9 @@ pub fn prepare_management(
             op: op.as_str().to_owned(),
         });
     }
-    // Accept the target as either the canonical `zkvid1…` Bech32m form or raw
-    // compressed/uncompressed hex, and normalize to the canonical form. This is
-    // the one place CLI/GUI input crosses into the protocol; the wire memo, the
-    // signed payload, and the authorization registry all key on the canonical
-    // string (`pubkey_bech32`), so we pin it here and use it for everything
-    // downstream. Normalizing also means we never broadcast a memo that replay
-    // would silently drop as an unparseable target. FINALIZE carries no target,
-    // so there's nothing to parse there.
-    let target_str = if op == Op::Finalize {
-        String::new()
-    } else {
-        let target_pk = parse_pubkey(target).ok_or_else(|| {
-            anyhow!(
-                "target {target:?} is not a valid pubkey (expected a zkvid1… key or compressed hex)"
-            )
-        })?;
-        pubkey_bech32(&target_pk)
-    };
     let value = match op {
-        Op::WriterAdd => Some(scope.ok_or_else(|| anyhow!("WRITERADD requires a scope"))?),
+        Op::WriterAdd => Some(arg.ok_or_else(|| anyhow!("WRITERADD requires a scope"))?),
+        Op::Config => Some(arg.ok_or_else(|| anyhow!("CONFIG requires a value"))?),
         _ => None,
     };
 
@@ -594,11 +648,7 @@ pub fn prepare_management(
     // (confirmed count + this client's in-flight management ops to the target),
     // so a verbatim re-broadcast of a stale OWNER*/WRITER* memo recovers the
     // wrong signer once the target's version has advanced.
-    let version = result
-        .target_versions
-        .get(&target_str)
-        .copied()
-        .unwrap_or(0)
+    let version = result.target_versions.get(&counter).copied().unwrap_or(0)
         + inflight_count(db_name, &result, &target_str, MGMT_OPS);
     let domain = bind_comment(&signing_domain(&prep.receiver_hex, op, version), comment);
     let payload = signed_payload(&domain, op, &target_str, value);
@@ -610,11 +660,12 @@ pub fn prepare_management(
         Memo::Text(t) => t.to_string(),
         _ => unreachable!("we just built a text memo"),
     };
-    let request = build_request(&prep.recipient_ua, &memo_text)?;
+    let request = build_request(&prep.recipient_ua, &memo_text, 0)?;
     Ok(PreparedWrite {
         zkv_addr: prep.zkv_addr,
         recipient_ua: prep.recipient_ua,
         memo_text,
+        pay_zat: 0,
         request,
     })
 }
@@ -665,6 +716,36 @@ fn ensure_client_supported(version: &VersionState) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Refuse a data write or role change while a setting this build does not know is
+/// in force: it may change which writes readers honor.
+fn ensure_config_supported(config: &ConfigState) -> anyhow::Result<()> {
+    let settings = config.unsupported();
+    if !settings.is_empty() {
+        return Err(WriteError::UnsupportedConfig { settings }.into());
+    }
+    Ok(())
+}
+
+/// Check a `CONFIG` before paying for it. Readers fail closed on a setting or
+/// value they do not know, so a typo here would lock them all out until it is
+/// undone.
+fn validate_setting(
+    current: &ConfigState,
+    setting: &str,
+    value: Option<&str>,
+) -> anyhow::Result<()> {
+    let value = value.ok_or_else(|| anyhow!("CONFIG requires a value"))?;
+    match Setting::parse(setting) {
+        Some(s) if s.accepts(value) => Ok(()),
+        Some(s) => anyhow::bail!("{setting} takes {}, not {value:?}", s.expects()),
+        None if value == CONFIG_OFF && current.entries().any(|(k, _)| k == setting) => Ok(()),
+        None => anyhow::bail!(
+            "unknown setting {setting:?}; the settings are: {}",
+            Setting::ALL.map(Setting::as_str).join(", ")
+        ),
+    }
+}
+
 /// Sign + build the INIT memo + assemble a `TransactionRequest`. Skips the
 /// init-state guard (this is what gets you out of `Uninitialized`). Does NOT
 /// broadcast. The caller is responsible for not double-broadcasting; the next
@@ -682,11 +763,12 @@ pub fn prepare_init(db_name: &str) -> anyhow::Result<PreparedWrite> {
         Memo::Text(t) => t.to_string(),
         _ => unreachable!("we just built a text memo"),
     };
-    let request = build_request(&prep.recipient_ua, &memo_text)?;
+    let request = build_request(&prep.recipient_ua, &memo_text, 0)?;
     Ok(PreparedWrite {
         zkv_addr: prep.zkv_addr,
         recipient_ua: prep.recipient_ua,
         memo_text,
+        pay_zat: 0,
         request,
     })
 }
@@ -771,7 +853,7 @@ pub async fn write_and_broadcast(
 }
 
 /// Sync (unless `no_sync`), prepare, and broadcast a batch of data writes as
-/// ONE transaction (a "sendmany"): N zero-value memo outputs, one ZIP-317 fee,
+/// ONE transaction (a "sendmany"): N memo outputs, one ZIP-317 fee,
 /// one txid. Returns the single broadcast txid. `no_sync` only skips the
 /// pre-broadcast sync; the batch is still broadcast immediately.
 ///
@@ -898,9 +980,9 @@ fn balances_zats(db_name: &str) -> anyhow::Result<(u64, u64)> {
 /// amount is optional upstream, deliberately: a genuine zero and "not known
 /// here" are different answers, and only the fallback should be reached for
 /// the latter. `required` then reverts to [`MIN_WRITE_FEE_ZATS`], which for a
-/// zkv write is a faithful floor (every memo output is zero-value, so the whole
-/// requirement is the fee) but understates a write that has to spend several
-/// notes.
+/// zkv write is a faithful floor (a memo output is normally zero-value, so the
+/// whole requirement is the fee) but understates a write that has to spend
+/// several notes or pay a `min_write_zat`.
 pub(crate) fn insufficient_from_engine(err: EngineError, db_name: &str) -> anyhow::Error {
     let EngineError::Rpc {
         code,
@@ -1001,7 +1083,15 @@ fn print_prepared(op: Op, key: &str, prepared: &PreparedWrite) {
     println!("{}", prepared.memo_text);
     eprintln!("--- end zkv memo ---");
     eprintln!();
-    eprintln!("Send a zero-value (memo-only) shielded payment to the recipient UA above with this exact memo.");
+    if prepared.pay_zat == 0 {
+        eprintln!("Send a zero-value (memo-only) shielded payment to the recipient UA above with this exact memo.");
+    } else {
+        eprintln!(
+            "Send a shielded payment of at least {} zatoshi to the recipient UA above with this \
+             exact memo; with less, readers ignore the write.",
+            prepared.pay_zat
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1153,8 +1243,61 @@ mod tests {
     }
 
     #[test]
+    fn validate_setting_refuses_what_readers_would_not_understand() {
+        let mut current = ConfigState::default();
+        let check = |c: &ConfigState, k, v| validate_setting(c, k, Some(v));
+        assert!(check(&current, "open_namespaces", "on").is_ok());
+        assert!(check(&current, "min_write_zat", "1000").is_ok());
+        assert!(check(&current, "min_write_zat", "0.1").is_err());
+        assert!(check(&current, "open_namespace", "on").is_err());
+        assert!(validate_setting(&current, "open_namespaces", None).is_err());
+
+        // A setting from a newer build can be turned off, only when it is on.
+        assert!(check(&current, "offchain", "off").is_err());
+        current.apply("offchain", "on");
+        assert!(check(&current, "offchain", "off").is_ok());
+        assert!(check(&current, "offchain", "on").is_err());
+        assert!(ensure_config_supported(&current).is_err());
+    }
+
+    #[test]
+    fn required_payment_prices_open_writes_and_explains_refusals() {
+        let me = pubkey_bech32(
+            &secp256k1::SecretKey::from_secret_bytes([7; 32])
+                .unwrap()
+                .public_key(),
+        );
+        let mine = format!("{}a", own_section(&me));
+        let write = |key| DataWrite {
+            signer: &me,
+            op: Op::Set,
+            key,
+            key_exists: false,
+        };
+        let mut state = ReplayResult::default();
+        let refusal = |s: &ReplayResult, key| {
+            required_payment(s, &write(key))
+                .unwrap_err()
+                .downcast::<WriteError>()
+                .unwrap()
+        };
+        assert!(matches!(
+            refusal(&state, &mine),
+            WriteError::UnauthorizedData { .. }
+        ));
+        state.config.apply("open_namespaces", "on");
+        assert_eq!(required_payment(&state, &write(&mine)).unwrap(), 0);
+        state.config.apply("min_write_zat", "1000");
+        assert_eq!(required_payment(&state, &write(&mine)).unwrap(), 1000);
+        assert!(matches!(
+            refusal(&state, "plain"),
+            WriteError::OutsideOwnSection { section, .. } if section == own_section(&me)
+        ));
+    }
+
+    #[test]
     fn build_request_rejects_bad_recipient() {
-        let err = build_request("not-a-zcash-address", "ZKV0 SET k v").unwrap_err();
+        let err = build_request("not-a-zcash-address", "ZKV0 SET k v", 0).unwrap_err();
         assert!(format!("{err:#}").contains("bad recipient UA"));
     }
 

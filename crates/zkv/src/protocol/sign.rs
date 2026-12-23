@@ -113,9 +113,9 @@ pub const VERSION_WINDOW: u64 = 256;
 /// sequence `seq` the writer referenced.
 ///
 /// - **Data ops** (`SET`/`SETL`/`DEL`) and **management ops**
-///   (`OWNERADD`/`OWNERDEL`/`WRITERADD`/`WRITERDEL`): `"<receiver>:<seq>"`, where
-///   `seq` is the count of honored writes to the entity (the data key, or the
-///   target pubkey) so far. This is the replay-protection counter; a tombstone
+///   (`OWNERADD`/`OWNERDEL`/`WRITERADD`/`WRITERDEL`/`CONFIG`):
+///   `"<receiver>:<seq>"`, where `seq` is the count of honored writes to the
+///   entity (the data key, the target pubkey, or the setting) so far. This is the replay-protection counter; a tombstone
 ///   *retains* its sequence, so a deleted key / revoked target cannot be
 ///   recreated by replaying its original creation. The sequence travels on the
 ///   wire as a compact prefix on the signature line (see [`encode_sig_line`]),
@@ -130,7 +130,8 @@ pub fn signing_domain(receiver: &str, op: Op, seq: u64) -> String {
         | Op::OwnerAdd
         | Op::OwnerDel
         | Op::WriterAdd
-        | Op::WriterDel => format!("{receiver}:{seq}"),
+        | Op::WriterDel
+        | Op::Config => format!("{receiver}:{seq}"),
         // INIT/VERSION/FINALIZE are not version-CAS'd (INIT is first-valid-wins;
         // VERSION uses its own transition rule; FINALIZE is a one-way latch).
         Op::Init | Op::Version | Op::Finalize => receiver.to_owned(),

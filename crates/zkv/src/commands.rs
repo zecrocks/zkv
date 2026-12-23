@@ -34,14 +34,18 @@ pub(crate) mod verify;
 pub(crate) mod watch;
 pub(crate) mod writer;
 
-/// After loading state, gate a read-path command on the database's required
-/// protocol version. Bails if the controlling `VERSION` memo blocks reads
-/// (`blockread`/`blockall`) for this out-of-date client; otherwise prints an
-/// upgrade warning to stderr when the database is merely newer than this build.
+/// After loading state, gate a read-path command on what the database asks of
+/// its clients: its settings and its required protocol version. Bails if it uses
+/// a setting this build does not know (the state shown could be wrong), or if
+/// the controlling `VERSION` memo blocks reads (`blockread`/`blockall`) for this
+/// out-of-date client; otherwise prints an upgrade warning to stderr when the
+/// database is merely newer than this build.
 pub(crate) fn gate_read(
-    version: &crate::internal::protocol::VersionState,
+    state: &crate::internal::protocol::ReplayResult,
     db_name: &str,
 ) -> anyhow::Result<()> {
+    crate::db::require_supported_config(&state.config)?;
+    let version = &state.version;
     if version.blocks_read() {
         anyhow::bail!(
             "database {db_name:?} has been upgraded to version {} and blocks reads for this \
