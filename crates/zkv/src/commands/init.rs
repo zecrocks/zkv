@@ -47,12 +47,12 @@ pub(crate) struct Command {
     #[arg(long, default_value = "mainnet", value_parser = Network::parse)]
     pub(crate) network: Network,
 
-    /// Shielded pool for this database: "ironwood" or "sapling". Fixed at
-    /// creation; every memo is read from and written to this pool. Defaults
-    /// to Ironwood (the NU6.3 Orchard pool) when omitted, on every network.
-    /// The legacy "orchard" label is import-only: it shares the Ironwood
-    /// receiver, so new databases use Ironwood, and `zkv restore` still
-    /// accepts "orchard" for wallets originally created with it.
+    /// Shielded pool for this database. Fixed at creation; every memo is read
+    /// from and written to this pool. "ironwood" (the NU6.3 Orchard pool) is
+    /// the default and the only choice on mainnet and testnet: since NU8 no
+    /// new funds can enter the Sapling pool, and "orchard" is a legacy label
+    /// for the same receiver. `zkv restore` still accepts both for wallets
+    /// originally created with them.
     #[arg(long, value_parser = parse_pool)]
     pub(crate) pool: Option<ShieldedPool>,
 
@@ -116,9 +116,9 @@ impl Command {
             return self.resume(&name).await;
         }
 
-        // Resolve the pool now that the network is known: default per network
-        // (Ironwood on testnet, Orchard on mainnet) and reject Ironwood on
-        // mainnet, before minting a seed or touching the chain.
+        // Resolve the pool now that the network is known (default Ironwood) and
+        // reject the import-only pools, before minting a seed or touching the
+        // chain.
         let pool = crate::config::resolve_pool_for_new_database(self.pool, params)?;
 
         // Mnemonic ceremony first; user sees their phrase even if the network is down.

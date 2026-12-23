@@ -149,25 +149,44 @@ pub fn resolve_pool_for_network(
     Ok(pool)
 }
 
+/// Whether a new Sapling database on `network` could never be used: from NU8
+/// (mainnet 3_685_000, testnet 4_726_000, both past) no new value can enter
+/// the Sapling pool (ZIP 219), so there is no way to fund its writes. Existing
+/// Sapling databases keep working, spending the Sapling funds they hold.
+/// Regtest schedules no NU8 (see `crate::network`), so it is not affected.
+pub fn sapling_closed(network: Network) -> bool {
+    network.activation_height(NetworkUpgrade::Nu8).is_some()
+}
+
+/// Reject pools a **brand-new** database can't be created with. The one
+/// creation rule, shared by the CLI, the facade and the GUI.
+pub fn ensure_pool_creatable(pool: ShieldedPool, network: Network) -> anyhow::Result<()> {
+    match pool {
+        ShieldedPool::Orchard => anyhow::bail!(
+            "new databases cannot use the legacy Orchard pool; use Ironwood (the same \
+             pool under NU6.3, identical receiver). Orchard remains available when \
+             restoring an existing wallet"
+        ),
+        ShieldedPool::Sapling if sapling_closed(network) => anyhow::bail!(
+            "new databases cannot use the Sapling pool: since NU8 no new funds can enter \
+             it, so the database could never pay for a write. Use Ironwood (the default). \
+             Sapling remains available when restoring an existing wallet"
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// Resolve the pool for a **brand-new** database (`zkv init`, the GUI create
 /// flow, the facade's `init_admin`): like [`resolve_pool_for_network`], but
-/// additionally rejects Orchard. Orchard is the legacy label for the same
-/// chain pool as Ironwood (identical receiver), so new databases take
-/// Ironwood; Orchard stays accepted on the import paths only (`zkv restore`,
-/// watch databases), where it must match the pool the wallet was originally
-/// created with.
+/// additionally applies [`ensure_pool_creatable`]. Orchard and Sapling stay
+/// accepted on the import paths (`zkv restore`, watch databases), where the
+/// pool must match the one the wallet was originally created with.
 pub fn resolve_pool_for_new_database(
     pool: Option<ShieldedPool>,
     network: Network,
 ) -> anyhow::Result<ShieldedPool> {
     let pool = resolve_pool_for_network(pool, network)?;
-    if pool == ShieldedPool::Orchard {
-        anyhow::bail!(
-            "new databases cannot use the legacy Orchard pool; use `--pool ironwood` \
-             (the same pool under NU6.3, identical receiver). Orchard remains available \
-             when importing an existing wallet with `zkv restore`"
-        );
-    }
+    ensure_pool_creatable(pool, network)?;
     Ok(pool)
 }
 
@@ -855,8 +874,8 @@ mod tests {
             ShieldedPool::Sapling
         );
         // resolve_pool_for_new_database: same fallback (Ironwood), but the
-        // legacy Orchard label is import-only and rejected for creation;
-        // Ironwood/Sapling stay creatable.
+        // legacy Orchard label is import-only and rejected for creation, and
+        // so is Sapling wherever NU8 is scheduled.
         assert_eq!(
             resolve_pool_for_new_database(None, MainNetwork).unwrap(),
             ShieldedPool::Ironwood
@@ -867,8 +886,14 @@ mod tests {
             resolve_pool_for_new_database(Some(ShieldedPool::Ironwood), MainNetwork).unwrap(),
             ShieldedPool::Ironwood
         );
+        for network in [MainNetwork, TestNetwork] {
+            let err = resolve_pool_for_new_database(Some(ShieldedPool::Sapling), network)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("NU8"), "{err}");
+        }
         assert_eq!(
-            resolve_pool_for_new_database(Some(ShieldedPool::Sapling), TestNetwork).unwrap(),
+            resolve_pool_for_new_database(Some(ShieldedPool::Sapling), Regtest).unwrap(),
             ShieldedPool::Sapling
         );
     }

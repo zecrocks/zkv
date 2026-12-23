@@ -87,7 +87,7 @@ axum = { version = "0.7", default-features = false, features = ["tokio", "http1"
 #
 # Two pinning rules, both inherited from zakura-core/wallet-libraries:
 #
-# - The crypto family is on 7.0.0-rc.1 and moves in lockstep. The 1.0 family was
+# - The crypto family is on 7.0.1-rc.3 and moves in lockstep. The 1.0 family was
 #   pinned `=1.0.0` because the rc4 wallet layer pinned it that way; from rc9.x
 #   the wallet layer asks for the family with caret requirements (`^5.4.0` at
 #   rc9.8), so it resolves to one version across the graph and every member
@@ -119,16 +119,16 @@ axum = { version = "0.7", default-features = false, features = ["tokio", "http1"
 # exceptions: a `WalletDb` handle must name its request-routing modes before
 # balance reads answer (`data::open_wallet_conn`), and pre-NU6.3 shielded
 # sends are gone (proving under the older Orchard circuits was removed).
-transparent = { package = "zakura-transparent", version = "7.0.0-rc.1" }
-zcash_address = { package = "zakura-address", version = "7.0.0-rc.1" }
-zcash_note_encryption = { package = "zakura-note-encryption", version = "7.0.0-rc.1" }
-zcash_client_backend = { package = "zakura-client-backend", version = "0.2.0-rc.1", features = ["lightwalletd-tonic-tls-webpki-roots", "orchard", "pczt"] }
-zcash_client_sqlite = { package = "zakura-client-sqlite", version = "0.2.0-rc.1", features = ["unstable", "orchard", "serde"] }
-zcash_keys = { package = "zakura-keys", version = "7.0.0-rc.1", features = ["orchard", "unstable"] }
-zcash_primitives = { package = "zakura-primitives", version = "7.0.0-rc.1" }
-zcash_protocol = { package = "zakura-protocol", version = "7.0.0-rc.1", features = ["local-consensus"] }
+transparent = { package = "zakura-transparent", version = "7.0.1-rc.3" }
+zcash_address = { package = "zakura-address", version = "7.0.1-rc.3" }
+zcash_note_encryption = { package = "zakura-note-encryption", version = "7.0.1-rc.3" }
+zcash_client_backend = { package = "zakura-client-backend", version = "0.2.0-rc.9", features = ["lightwalletd-tonic-tls-webpki-roots", "orchard", "pczt"] }
+zcash_client_sqlite = { package = "zakura-client-sqlite", version = "0.2.0-rc.10", features = ["unstable", "orchard", "serde"] }
+zcash_keys = { package = "zakura-keys", version = "7.0.1-rc.3", features = ["orchard", "unstable"] }
+zcash_primitives = { package = "zakura-primitives", version = "7.0.1-rc.3" }
+zcash_protocol = { package = "zakura-protocol", version = "7.0.1-rc.3", features = ["local-consensus"] }
 zip32 = "0.2"
-zip321 = { package = "zakura-zip321", version = "7.0.0-rc.1" }
+zip321 = { package = "zakura-zip321", version = "7.0.1-rc.3" }
 
 # The wallet engine. zecd is a Zcash wallet server that ships an embeddable
 # node (`zecd::node::NodeBuilder` / `Node::call`) over this exact Zcash set, so
@@ -161,10 +161,12 @@ zip321 = { package = "zakura-zip321", version = "7.0.0-rc.1" }
 # `lock::{is_datadir_locked, datadir_lock_path}` (so a held datadir is a typed
 # error rather than a message match).
 #
-# WHICH ZECD. 0.11.0-rc1: NU8 (mainnet 3_685_000; from that block 0.10.x
-# builds transactions upgraded nodes reject) on the Zakura Common 7.0.0-rc.1
-# crates and the 0.2.0-rc.1 wallet layer, whose migrations an older zkv cannot
-# open. Before it, the 0.10.0 line: the 0.9.0 line's NU7 support (mainnet
+# WHICH ZECD. 0.11.0: NU8 (mainnet 3_685_000; from that block 0.10.x
+# builds transactions upgraded nodes reject) on the Zakura Common 7.0.1-rc.3
+# crates and the 0.2 wallet layer, whose migrations an older zkv cannot open.
+# Over 0.11.0-rc1 it loads the Ironwood subtree roots, without which a wallet
+# with a birthday from before about NU6.3 stops syncing on mainnet with
+# `SubtreeDiscontinuity`. Before it, the 0.10.0 line: the 0.9.0 line's NU7 support (mainnet
 # 3_543_405; from that block 0.8.x builds transactions upgraded nodes reject),
 # on the Zakura Common 5.4 crates, with cold sync and memo backfill that no
 # longer slow down with a wallet's history (the wallet crates gained the
@@ -172,11 +174,11 @@ zip321 = { package = "zakura-zip321", version = "7.0.0-rc.1" }
 # ChainHub, the multi-wallet fleet, SOCKS5 for the node's own dialing, the h2
 # load-shed fix, the Zakura switch and the fleet API #270 answered.
 #
-# zecd carries the same Zakura pins zkv does (`zakura-*` 7.0.0-rc.1, the
-# wallet layer `0.2.0-rc.1`, `rand 0.10`, MSRV 1.97). The lockfile holds every
-# `zakura-*` crate at exactly the version zecd 0.11.0-rc1 was released and
-# tested against, although the caret requirements would admit 7.0.0 and later
-# wallet rcs. (This
+# zecd carries the same Zakura pins zkv does (`zakura-*` 7.0.1-rc.3, the
+# wallet layer `0.2.0-rc.9`/`-rc.10`, `rand 0.10`, MSRV 1.97). The lockfile holds every
+# `zakura-*` crate at exactly the version zecd 0.11.0 was released and
+# tested against, although the caret requirements would admit later wallet
+# rcs. (This
 # is the `zecd` crate from zecrocks/zecd. `rosed`, its renamed sibling from
 # fathom-x/rose, is a separate line and not what zkv embeds.)
 #
@@ -199,11 +201,11 @@ zip321 = { package = "zakura-zip321", version = "7.0.0-rc.1" }
 #   database meets it, and it gets an error naming the lag.
 #
 # Pin the exact version while the fleet's manifest format and RPCs carry no
-# compatibility guarantee: `=0.11.0-rc1`, so nothing in an experimental upstream
+# compatibility guarantee: `=0.11.0`, so nothing in an experimental upstream
 # surface moves under zkv unnoticed. Move it deliberately and re-run the whole
 # gate; `crates/zkv/src/engine/config.rs`'s canaries are what say where an
 # upstream default changed.
-zecd = { version = "=0.11.0-rc1", default-features = false }
+zecd = { version = "=0.11.0", default-features = false }
 
 # NOTE: there is deliberately no [patch.crates-io] section any more.
 #

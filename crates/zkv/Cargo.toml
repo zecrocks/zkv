@@ -68,8 +68,8 @@ nonempty = { version = "0.11", default-features = false }
 # their upstream keys so no `use` path changes; they are pinned `=1.0.0` because
 # the wallet layer pins them that way. See the Zcash block in the workspace
 # Cargo.toml for the whole arrangement and the lockstep rule.
-orchard = { package = "zakura-orchard", version = "7.0.0-rc.1", default-features = false }
-sapling = { package = "zakura-sapling-crypto", version = "7.0.0-rc.1" }
+orchard = { package = "zakura-orchard", version = "7.0.1-rc.3", default-features = false }
+sapling = { package = "zakura-sapling-crypto", version = "7.0.1-rc.3" }
 transparent = { workspace = true }
 zcash_address = { workspace = true }
 zcash_client_backend = { workspace = true }

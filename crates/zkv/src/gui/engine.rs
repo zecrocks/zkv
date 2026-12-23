@@ -1411,6 +1411,9 @@ impl Engine {
         let _guard = lock.lock().await;
         let conn = self.conn.clone();
         run_blocking(move |h| {
+            // The confirmed-phrase branch goes through the restore constructor,
+            // which accepts import-only pools, so apply the creation rule here.
+            crate::config::ensure_pool_creatable(pool, network).map_err(ZkvError::Other)?;
             // With a confirmed phrase (the deferred create flow) persist that
             // exact seed; without one, mint a fresh seed in place (CLI parity).
             let (db, phrase) = match phrase {

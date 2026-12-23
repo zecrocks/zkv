@@ -552,12 +552,9 @@ const CreateFlow = ({ onCancel, onCreate, onGeneratePhrase, onInit, pollDb, minI
   const [step, setStep] = React.useState(0);
   const [name, setName] = React.useState("");
   const [network, setNetwork] = React.useState("mainnet");
-  // Default pool tracks the network; Ironwood is the default everywhere now
-  // that NU6.3 is active on mainnet, so the initial pool is ironwood.
-  const [pool, setPool] = React.useState("ironwood");
-  // Until the user picks a pool explicitly, it tracks the network's default
-  // (see `defaultPoolFor`).
-  const [poolTouched, setPoolTouched] = React.useState(false);
+  // New databases always use Ironwood: Orchard is a legacy label for the same
+  // receiver, and since NU8 no new funds can enter the Sapling pool.
+  const pool = "ironwood";
   // The generated recovery phrase. Held in memory only until the user confirms
   // it (step 2); the database directory is not persisted before then.
   const [phrase, setPhrase] = React.useState<string | null>(null);
@@ -586,27 +583,6 @@ const CreateFlow = ({ onCancel, onCreate, onGeneratePhrase, onInit, pollDb, minI
     confirmWords[3] === words[3] &&
     confirmWords[11] === words[11] &&
     confirmWords[19] === words[19];
-
-  // Ironwood (the NU6.3 Orchard pool) is live on every network since NU6.3
-  // activated on mainnet (height 3,428,143, 2026-07-28), and is the default
-  // everywhere. Ironwood and Orchard share the Orchard receiver, so an old
-  // Orchard wallet keeps working and upgrades on its first Ironwood send.
-  const ironwoodAvailable = (_net: string) => true;
-  const defaultPoolFor = (net: string) => (ironwoodAvailable(net) ? "ironwood" : "orchard");
-  const selectNetwork = (net: string) => {
-    setNetwork(net);
-    if (!poolTouched) {
-      setPool(defaultPoolFor(net));
-    } else if (!ironwoodAvailable(net) && pool === "ironwood") {
-      // Ironwood is disabled on mainnet: fall back to its Orchard equivalent.
-      setPool("orchard");
-    }
-  };
-  const selectPool = (p: string) => {
-    if (p === "ironwood" && !ironwoodAvailable(network)) return;
-    setPool(p);
-    setPoolTouched(true);
-  };
 
   // Local db-name validation, mirrors the backend's data::validate_db_name:
   // ASCII letters, digits, '-' and '_', 1..24 chars, and not already in use.
@@ -834,10 +810,10 @@ const CreateFlow = ({ onCancel, onCreate, onGeneratePhrase, onInit, pollDb, minI
                 <div className="field-block">
                   <label>Network</label>
                   <div className="seg">
-                    <button className={network === "mainnet" ? "on" : ""} onClick={() => selectNetwork("mainnet")}>
+                    <button className={network === "mainnet" ? "on" : ""} onClick={() => setNetwork("mainnet")}>
                       <Icon name="globe" size={12} /> mainnet
                     </button>
-                    <button className={network === "testnet" ? "on" : ""} onClick={() => selectNetwork("testnet")}>
+                    <button className={network === "testnet" ? "on" : ""} onClick={() => setNetwork("testnet")}>
                       <Icon name="flask-conical" size={12} /> testnet
                     </button>
                   </div>
@@ -846,21 +822,6 @@ const CreateFlow = ({ onCancel, onCreate, onGeneratePhrase, onInit, pollDb, minI
                       Receive TAZ from our faucet to get started within limits.
                     </div>
                   )}
-                </div>
-                <div className="field-block">
-                  <label>Shielded pool</label>
-                  <div className="seg">
-                    <button className={pool === "ironwood" ? "on" : ""} onClick={() => selectPool("ironwood")}>
-                      <Icon name="trees" size={12} /> ironwood
-                    </button>
-                    <button className={pool === "sapling" ? "on" : ""} onClick={() => selectPool("sapling")}>
-                      <Icon name="leaf" size={12} /> sapling
-                    </button>
-                  </div>
-                  <div className="hint" style={{ fontSize: 12.5, color: "var(--fg-3)", marginTop: 4 }}>
-                    Ironwood is the current Orchard pool (NU6.3); the legacy Orchard label is
-                    available only when importing an existing wallet.
-                  </div>
                 </div>
               </div>
             </div>

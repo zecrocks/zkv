@@ -690,7 +690,7 @@ fn parse_network(s: &str) -> Result<Network, ApiError> {
 
 /// Parse the optional `pool` field from a create request. Absent means the
 /// network's default pool (Ironwood everywhere). The facade additionally
-/// rejects the legacy Orchard label for brand-new databases (import-only).
+/// rejects the import-only pools (Orchard, Sapling) for brand-new databases.
 fn parse_pool(s: Option<&str>, network: Network) -> Result<ShieldedPool, ApiError> {
     match s {
         None => Ok(crate::config::default_pool_for_network(network)),
@@ -1301,6 +1301,24 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         assert!(body_string(res).await.contains("\"paused\":true"));
+    }
+
+    /// The GUI's confirmed-phrase create goes through the restore constructor,
+    /// which accepts import-only pools, so the creation rule has to hold here.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn api_create_with_a_phrase_refuses_sapling() {
+        let phrase = Engine::new(ConnectionArgs::default())
+            .generate_phrase()
+            .phrase;
+        let body = format!(
+            r#"{{"name":"saplingnope","network":"mainnet","pool":"sapling","phrase":"{phrase}"}}"#
+        );
+        let res = router(test_state("secrettoken"))
+            .oneshot(api_post("/api/databases", &body, "secrettoken"))
+            .await
+            .unwrap();
+        assert!(!res.status().is_success());
+        assert!(body_string(res).await.contains("NU8"));
     }
 
     #[test]

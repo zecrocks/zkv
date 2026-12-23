@@ -492,12 +492,13 @@ impl Database {
     }
 
     /// Like [`Database::init_admin`], but lets the caller pick the shielded
-    /// pool (Ironwood or Sapling) the database lives in. Every memo is read
-    /// from and written to this pool; it is fixed at creation. `init_admin`
-    /// defaults to Ironwood on every network. The legacy Orchard label is
-    /// rejected here ([`ZkvError::Other`]): it shares the Ironwood receiver,
-    /// so new databases use Ironwood, while [`Database::restore_admin_with_pool`]
-    /// still accepts Orchard for wallets originally created with it.
+    /// pool the database lives in. Every memo is read from and written to this
+    /// pool; it is fixed at creation. `init_admin` defaults to Ironwood on
+    /// every network, and on mainnet and testnet it is the only pool accepted
+    /// here (anything else is [`ZkvError::Other`]): the legacy Orchard label
+    /// shares the Ironwood receiver, and since NU8 no new funds can enter the
+    /// Sapling pool. [`Database::restore_admin_with_pool`] still accepts both
+    /// for wallets originally created with them.
     pub async fn init_admin_with_pool(
         name: &str,
         network: Network,
@@ -507,7 +508,7 @@ impl Database {
         use bip0039::{Count, Mnemonic};
 
         ensure_pool_available(pool, network)?;
-        ensure_pool_creatable(pool)?;
+        crate::config::ensure_pool_creatable(pool, network).map_err(ZkvError::Other)?;
         let mnemonic = Mnemonic::generate(Count::Words24);
         let phrase = mnemonic.phrase().to_owned();
         let db = create_admin(name, network, &mnemonic, None, pool, conn).await?;
@@ -1843,22 +1844,6 @@ fn ensure_pool_available(pool: ShieldedPool, network: Network) -> Result<()> {
         return Err(ZkvError::Other(anyhow::anyhow!(
             "the Ironwood pool is not available on this network; create the database \
              with the Orchard pool instead"
-        )));
-    }
-    Ok(())
-}
-
-/// Reject pools a brand-new database can't be created with: the legacy
-/// Orchard label is import-only (it shares the Ironwood receiver, so new
-/// databases use Ironwood; restore/watch paths still accept Orchard for
-/// wallets originally created with it). Guards the creation facade so the
-/// CLI, GUI, and library all enforce the same policy.
-fn ensure_pool_creatable(pool: ShieldedPool) -> Result<()> {
-    if pool == ShieldedPool::Orchard {
-        return Err(ZkvError::Other(anyhow::anyhow!(
-            "new databases cannot use the legacy Orchard pool; use Ironwood (the same \
-             pool under NU6.3, identical receiver). Orchard remains available when \
-             restoring an existing wallet"
         )));
     }
     Ok(())
