@@ -415,6 +415,7 @@ fn print_table(result: &HistoryResult) {
         status: StatusCell,
         by: String,
         by_is_creator: bool,
+        comment: Option<String>,
     }
 
     let creator = result.signer.as_str();
@@ -439,6 +440,7 @@ fn print_table(result: &HistoryResult) {
                 status: status_cell(e),
                 by,
                 by_is_creator,
+                comment: e.comment(),
             }
         })
         .collect();
@@ -492,6 +494,10 @@ fn print_table(result: &HistoryResult) {
             status,
             by,
         );
+        // The signed comment, if any, on its own dimmed line under its write.
+        if let Some(c) = &r.comment {
+            println!("  {}", out::dim(&format!("  #{c}")));
+        }
     }
 }
 
@@ -584,6 +590,8 @@ struct HistoryEntryJson<'a> {
     signer: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     verified: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comment: Option<String>,
     status: StatusJson,
 }
 
@@ -601,6 +609,7 @@ impl<'a> From<&'a HistoryEntry> for HistoryEntryJson<'a> {
             signature: e.signature.as_deref(),
             signer: e.signer.as_deref(),
             verified: e.verified,
+            comment: e.comment(),
             status: StatusJson::from(&e.status),
         }
     }

@@ -20,9 +20,9 @@ use crate::{
         account::{account_keys, signing_key},
         pending::{self, PendingEntry},
         protocol::{
-            build_init_memo, build_memo, parse_pubkey, pubkey_bech32, sign_command,
-            signed_init_payload, signed_payload, signing_domain, InitState, Op, PendingOp,
-            ReplayResult, VersionState,
+            bind_comment, build_init_memo, build_memo_with_comment, parse_pubkey, pubkey_bech32,
+            sign_command, signed_init_payload, signed_payload, signing_domain, InitState, Op,
+            PendingOp, ReplayResult, VersionState,
         },
         state::{load_state, INIT_CONFIRMATIONS},
     },
@@ -291,6 +291,7 @@ pub fn prepare(
     op: Op,
     key: &str,
     value: Option<&str>,
+    comment: Option<&str>,
 ) -> anyhow::Result<PreparedWrite> {
     // Refuse writes until INIT has reached the write threshold. Readers will
     // silently drop pre-INIT writes anyway (per the replay rules); failing
@@ -322,7 +323,8 @@ pub fn prepare(
     // advance `kv_versions` on pending ops too, so all stay visible).
     let version = result.kv_versions.get(key).copied().unwrap_or(0)
         + inflight_count(db_name, &result, key, DATA_OPS);
-    let domain = signing_domain(&prep.receiver_hex, op, version);
+    // A first-line comment is signed too: its hash is folded into the domain.
+    let domain = bind_comment(&signing_domain(&prep.receiver_hex, op, version), comment);
     let payload = signed_payload(&domain, op, key, value);
     let sig = sign_command(&prep.sk, &payload);
     // Wipe the signing key as soon as we're done with it (best-effort; secp256k1
@@ -330,7 +332,7 @@ pub fn prepare(
     prep.sk.non_secure_erase();
     // The sequence rides on the wire (compact prefix on the signature line) so
     // readers know which version this write referenced without guessing.
-    let memo = build_memo(op, key, value, version, &sig)?;
+    let memo = build_memo_with_comment(op, key, value, version, &sig, comment)?;
     let memo_text = match Memo::try_from(memo)? {
         Memo::Text(t) => t.to_string(),
         _ => unreachable!("we just built a text memo"),
@@ -351,6 +353,8 @@ pub struct BatchItem<'a> {
     pub op: Op,
     pub key: &'a str,
     pub value: Option<&'a str>,
+    /// Optional signed first-line comment for this op's memo.
+    pub comment: Option<&'a str>,
 }
 
 /// One planned batch op with its resolved replay version and the key-existence
@@ -361,6 +365,7 @@ struct BatchPlanItem {
     op: Op,
     key: String,
     value: Option<String>,
+    comment: Option<String>,
     version: u64,
     key_exists: bool,
 }
@@ -403,6 +408,7 @@ fn sequence_versions(
             op: item.op,
             key: item.key.to_owned(),
             value: item.value.map(str::to_owned),
+            comment: item.comment.map(str::to_owned),
             version,
             key_exists,
         });
@@ -483,15 +489,19 @@ pub fn prepare_batch(
                 key: item.key.clone(),
             });
         }
-        let domain = signing_domain(&prep.receiver_hex, item.op, item.version);
+        let domain = bind_comment(
+            &signing_domain(&prep.receiver_hex, item.op, item.version),
+            item.comment.as_deref(),
+        );
         let payload = signed_payload(&domain, item.op, &item.key, item.value.as_deref());
         let sig = sign_command(&prep.sk, &payload);
-        let memo = build_memo(
+        let memo = build_memo_with_comment(
             item.op,
             &item.key,
             item.value.as_deref(),
             item.version,
             &sig,
+            item.comment.as_deref(),
         )?;
         let memo_text = match Memo::try_from(memo)? {
             Memo::Text(t) => t.to_string(),
@@ -530,6 +540,7 @@ pub fn prepare_management(
     op: Op,
     target: &str,
     scope: Option<&str>,
+    comment: Option<&str>,
 ) -> anyhow::Result<PreparedWrite> {
     debug_assert!(op.is_management(), "prepare_management on a non-mgmt op");
     let result = load_state(db_name, INIT_CONFIRMATIONS, false)?;
@@ -577,12 +588,12 @@ pub fn prepare_management(
         .copied()
         .unwrap_or(0)
         + inflight_count(db_name, &result, &target_str, MGMT_OPS);
-    let domain = signing_domain(&prep.receiver_hex, op, version);
+    let domain = bind_comment(&signing_domain(&prep.receiver_hex, op, version), comment);
     let payload = signed_payload(&domain, op, &target_str, value);
     let sig = sign_command(&prep.sk, &payload);
     // Wipe the signing key as soon as we're done with it (best-effort).
     prep.sk.non_secure_erase();
-    let memo = build_memo(op, &target_str, value, version, &sig)?;
+    let memo = build_memo_with_comment(op, &target_str, value, version, &sig, comment)?;
     let memo_text = match Memo::try_from(memo)? {
         Memo::Text(t) => t.to_string(),
         _ => unreachable!("we just built a text memo"),
@@ -707,6 +718,9 @@ pub async fn broadcast_init(db_name: &str, engine: &Engine) -> anyhow::Result<St
 /// and broadcast immediately. No stdout/stderr output; the caller decides
 /// how to surface the txid (CLI commands print it; library consumers use
 /// the returned string).
+// Each argument is a distinct input of one write (where it goes, who signs,
+// through which engine, and the op itself); a struct would only move them.
+#[allow(clippy::too_many_arguments)]
 pub async fn write_and_broadcast(
     db_name: &str,
     signer: Option<&str>,
@@ -715,6 +729,7 @@ pub async fn write_and_broadcast(
     op: Op,
     key: &str,
     value: Option<&str>,
+    comment: Option<&str>,
 ) -> anyhow::Result<String> {
     // See `broadcast_init` on why this takes no `DbLock`: the node's datadir
     // lock is the same file, and it spans the sync and the send together.
@@ -728,7 +743,7 @@ pub async fn write_and_broadcast(
         crate::internal::sync::prune_pending(db_name);
     }
 
-    let prepared = prepare(db_name, signer, op, key, value)?;
+    let prepared = prepare(db_name, signer, op, key, value, comment)?;
     tracing::debug!(
         zkv_addr = %prepared.zkv_addr,
         recipient_ua = %prepared.recipient_ua,
@@ -795,6 +810,9 @@ pub async fn write_many_and_broadcast(
 /// pubkey as the "key", and the scope as the "value"; `merge_pending`
 /// only synthesizes data ops, so a pending management op never masquerades as
 /// a key/value (its effect only shows once confirmed, like any registry op).
+// Each argument is a distinct input of one write (where it goes, who signs,
+// through which engine, and the op itself); a struct would only move them.
+#[allow(clippy::too_many_arguments)]
 pub async fn manage_and_broadcast(
     db_name: &str,
     signer: Option<&str>,
@@ -803,6 +821,7 @@ pub async fn manage_and_broadcast(
     op: Op,
     target: &str,
     scope: Option<&str>,
+    comment: Option<&str>,
 ) -> anyhow::Result<String> {
     // See `broadcast_init` on why this takes no `DbLock`: the node's datadir
     // lock is the same file, and it spans the sync and the send together.
@@ -816,7 +835,7 @@ pub async fn manage_and_broadcast(
         crate::internal::sync::prune_pending(db_name);
     }
 
-    let prepared = prepare_management(db_name, signer, op, target, scope)?;
+    let prepared = prepare_management(db_name, signer, op, target, scope, comment)?;
     tracing::debug!(
         zkv_addr = %prepared.zkv_addr,
         recipient_ua = %prepared.recipient_ua,
@@ -936,8 +955,9 @@ pub fn write_and_print(
     op: Op,
     key: &str,
     value: Option<&str>,
+    comment: Option<&str>,
 ) -> anyhow::Result<()> {
-    let prepared = prepare(db_name, signer, op, key, value)?;
+    let prepared = prepare(db_name, signer, op, key, value, comment)?;
     print_prepared(op, key, &prepared);
     Ok(())
 }
@@ -952,8 +972,9 @@ pub fn manage_and_print(
     op: Op,
     target: &str,
     scope: Option<&str>,
+    comment: Option<&str>,
 ) -> anyhow::Result<()> {
-    let prepared = prepare_management(db_name, signer, op, target, scope)?;
+    let prepared = prepare_management(db_name, signer, op, target, scope, comment)?;
     print_prepared(op, target, &prepared);
     Ok(())
 }
@@ -977,7 +998,12 @@ mod tests {
     use crate::internal::protocol::{BlockSet, MAX_DB_VERSION};
 
     fn item<'a>(op: Op, key: &'a str, value: Option<&'a str>) -> BatchItem<'a> {
-        BatchItem { op, key, value }
+        BatchItem {
+            op,
+            key,
+            value,
+            comment: None,
+        }
     }
 
     fn exists(keys: &[&str]) -> HashSet<String> {

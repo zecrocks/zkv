@@ -127,9 +127,18 @@ use crate::{
 pub enum WriteOp {
     /// Set `key` to `value`. The wire form is picked automatically by
     /// [`Op::set_for_value`] (`SET`, or `SETL` for empty/newline values).
-    Set { key: String, value: String },
+    Set {
+        key: String,
+        value: String,
+        /// Optional signed first-line comment (see [`WriteOp::with_comment`]).
+        comment: Option<String>,
+    },
     /// Delete `key`.
-    Del { key: String },
+    Del {
+        key: String,
+        /// Optional signed first-line comment (see [`WriteOp::with_comment`]).
+        comment: Option<String>,
+    },
 }
 
 impl WriteOp {
@@ -138,12 +147,29 @@ impl WriteOp {
         WriteOp::Set {
             key: key.into(),
             value: value.into(),
+            comment: None,
         }
     }
 
     /// Convenience constructor for a DEL op.
     pub fn del(key: impl Into<String>) -> WriteOp {
-        WriteOp::Del { key: key.into() }
+        WriteOp::Del {
+            key: key.into(),
+            comment: None,
+        }
+    }
+
+    /// Attach a one-line comment to this op's memo: why a value changed, who
+    /// asked. It is signed with the write (its hash is folded into the signing
+    /// domain), so nobody can add, change or strip it, and readers see it in
+    /// [`HistoryEntry::comment`]. It must not contain a newline, and it uses
+    /// memo space (512 bytes in all).
+    pub fn with_comment(mut self, comment: impl Into<String>) -> WriteOp {
+        let c = Some(comment.into());
+        match &mut self {
+            WriteOp::Set { comment, .. } | WriteOp::Del { comment, .. } => *comment = c,
+        }
+        self
     }
 }
 
@@ -1197,7 +1223,7 @@ impl Database {
     /// [`Op::set_for_value`]: `SET` for ordinary values, `SETL` when
     /// the value is empty or contains a newline.
     pub async fn set(&self, key: &str, value: &str) -> Result<String> {
-        self.do_write(false, Op::set_for_value(value), key, Some(value))
+        self.do_write(false, Op::set_for_value(value), key, Some(value), None)
             .await
     }
 
@@ -1205,7 +1231,7 @@ impl Database {
     /// signs and broadcasts immediately, it just doesn't refresh the wallet
     /// first. For consumers that drive their own [`Database::sync`] cadence.
     pub async fn set_no_sync(&self, key: &str, value: &str) -> Result<String> {
-        self.do_write(true, Op::set_for_value(value), key, Some(value))
+        self.do_write(true, Op::set_for_value(value), key, Some(value), None)
             .await
     }
 
@@ -1221,13 +1247,13 @@ impl Database {
 
     /// Same as [`Database::set`] but for DEL.
     pub async fn del(&self, key: &str) -> Result<String> {
-        self.do_write(false, Op::Del, key, None).await
+        self.do_write(false, Op::Del, key, None, None).await
     }
 
     /// Like [`Database::del`] but skips the pre-broadcast sync (it still
     /// broadcasts immediately; see [`Database::set_no_sync`]).
     pub async fn del_no_sync(&self, key: &str) -> Result<String> {
-        self.do_write(true, Op::Del, key, None).await
+        self.do_write(true, Op::Del, key, None, None).await
     }
 
     /// Deprecated alias for [`Database::del_no_sync`]. "Offline" misleads:
@@ -1237,6 +1263,38 @@ impl Database {
     )]
     pub async fn del_offline(&self, key: &str) -> Result<String> {
         self.del_no_sync(key).await
+    }
+
+    /// [`Database::set`] with a signed one-line comment on the memo (see
+    /// [`WriteOp::with_comment`]). `no_sync` skips the pre-broadcast sync, as
+    /// [`Database::set_no_sync`] does.
+    pub async fn set_with_comment(
+        &self,
+        key: &str,
+        value: &str,
+        comment: &str,
+        no_sync: bool,
+    ) -> Result<String> {
+        self.do_write(
+            no_sync,
+            Op::set_for_value(value),
+            key,
+            Some(value),
+            Some(comment),
+        )
+        .await
+    }
+
+    /// [`Database::del`] with a signed one-line comment on the memo (see
+    /// [`WriteOp::with_comment`]).
+    pub async fn del_with_comment(
+        &self,
+        key: &str,
+        comment: &str,
+        no_sync: bool,
+    ) -> Result<String> {
+        self.do_write(no_sync, Op::Del, key, None, Some(comment))
+            .await
     }
 
     /// Sync, then sign and broadcast many writes as ONE transaction (a
@@ -1372,6 +1430,7 @@ impl Database {
             Op::set_for_value(value),
             key,
             Some(value),
+            None,
         )
         .map_err(map_write_error)
     }
@@ -1381,13 +1440,21 @@ impl Database {
     /// GUI Reference builder uses this for the dedicated SETL opcode page.
     pub fn prepare_setl(&self, key: &str, value: &str) -> Result<PreparedWrite> {
         self.require_signer()?;
-        prepare(&self.name, self.signer_name(), Op::SetL, key, Some(value)).map_err(map_write_error)
+        prepare(
+            &self.name,
+            self.signer_name(),
+            Op::SetL,
+            key,
+            Some(value),
+            None,
+        )
+        .map_err(map_write_error)
     }
 
     /// Same as [`Database::prepare_set`] but for DEL.
     pub fn prepare_del(&self, key: &str) -> Result<PreparedWrite> {
         self.require_signer()?;
-        prepare(&self.name, self.signer_name(), Op::Del, key, None).map_err(map_write_error)
+        prepare(&self.name, self.signer_name(), Op::Del, key, None, None).map_err(map_write_error)
     }
 
     /// Sign + build the INIT memo into a [`PreparedWrite`] without
@@ -1514,6 +1581,7 @@ impl Database {
             op,
             target,
             scope_str.as_deref(),
+            None,
         )
         .map_err(map_write_error)
     }
@@ -1534,6 +1602,7 @@ impl Database {
             op,
             target,
             scope.as_deref(),
+            None,
         )
         .await
         .map_err(map_write_error);
@@ -1546,6 +1615,7 @@ impl Database {
         op: Op,
         key: &str,
         value: Option<&str>,
+        comment: Option<&str>,
     ) -> Result<String> {
         let engine = self.write_engine(no_sync).await?;
         let out = write_and_broadcast(
@@ -1556,6 +1626,7 @@ impl Database {
             op,
             key,
             value,
+            comment,
         )
         .await
         .map_err(map_write_error);
@@ -1574,15 +1645,21 @@ impl Database {
         let items: Vec<BatchItem> = ops
             .iter()
             .map(|op| match op {
-                WriteOp::Set { key, value } => BatchItem {
+                WriteOp::Set {
+                    key,
+                    value,
+                    comment,
+                } => BatchItem {
                     op: Op::set_for_value(value),
                     key,
                     value: Some(value),
+                    comment: comment.as_deref(),
                 },
-                WriteOp::Del { key } => BatchItem {
+                WriteOp::Del { key, comment } => BatchItem {
                     op: Op::Del,
                     key,
                     value: None,
+                    comment: comment.as_deref(),
                 },
             })
             .collect();

@@ -24,6 +24,11 @@ pub(crate) struct Command {
     /// doesn't refresh the wallet first). Use when you control sync timing.
     #[arg(long = "no-sync", alias = "offline")]
     no_sync: bool,
+
+    /// A one-line comment to sign into the memo (why the value changed, who
+    /// asked). Readers see it in `zkv history`; it uses memo space.
+    #[arg(long)]
+    comment: Option<String>,
 }
 
 impl Command {
@@ -40,10 +45,14 @@ impl Command {
             self.key,
             ui::dim("broadcasting…"),
         ));
-        let txid = if self.no_sync {
-            database.set_no_sync(&self.key, &self.value).await?
-        } else {
-            database.set(&self.key, &self.value).await?
+        let txid = match self.comment.as_deref() {
+            Some(c) => {
+                database
+                    .set_with_comment(&self.key, &self.value, c, self.no_sync)
+                    .await?
+            }
+            None if self.no_sync => database.set_no_sync(&self.key, &self.value).await?,
+            None => database.set(&self.key, &self.value).await?,
         };
         ui::success(format!("broadcast tx {}", ui::short_hash(&txid)));
         println!("{txid}");

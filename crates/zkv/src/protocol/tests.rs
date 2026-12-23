@@ -2276,6 +2276,40 @@ fn render_memo_text_matches_build_memo() {
 }
 
 #[test]
+fn history_entry_surfaces_the_signed_comment() {
+    let (sk, pk) = keypair();
+    let addr = "zkv1test1";
+    let commented = op_memo_commented(&sk, addr, Op::Set, "a", Some("1"), 0, " delisted: rule 4");
+    let entry = history_entry_from_memo(
+        addr,
+        &pk,
+        &commented,
+        Some(500),
+        None,
+        "txhex".to_owned(),
+        0,
+        HistoryStatus::Confirmed { confirmations: 1 },
+    )
+    .expect("a commented SET produces an entry");
+    assert_eq!(entry.verified, Some(true));
+    assert_eq!(entry.comment().as_deref(), Some(" delisted: rule 4"));
+
+    let plain = op_memo(&sk, addr, Op::Set, "a", Some("1"));
+    let entry = history_entry_from_memo(
+        addr,
+        &pk,
+        &plain,
+        Some(500),
+        None,
+        "txhex".to_owned(),
+        0,
+        HistoryStatus::Confirmed { confirmations: 1 },
+    )
+    .expect("a plain SET produces an entry");
+    assert_eq!(entry.comment(), None);
+}
+
+#[test]
 fn history_entry_from_memo_builds_verified_set() {
     let (sk, pk) = keypair();
     let addr = "zkv1test1";

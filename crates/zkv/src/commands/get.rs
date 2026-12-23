@@ -9,8 +9,8 @@ use crate::{
     data::resolve_db,
     internal::{
         pending,
-        protocol::{InitState, KeyState, PendingOp},
-        state::load_state,
+        protocol::{HistoryStatus, InitState, KeyState, Op, PendingOp},
+        state::{load_history_page, load_state, HistoryOrder},
         sync::{read_sync_tolerance, read_sync_with_status},
     },
 };
@@ -21,7 +21,9 @@ pub(crate) enum OutputFormat {
     #[default]
     Friendly,
     /// Machine-readable JSON. Shape: full dump → `{ "keys": { ... } }`,
-    /// single key → `{ "key": "...", "value": ..., "pending": [...] }`.
+    /// single key → `{ "key": "...", "value": ..., "pending": [...],
+    /// "last_write": { "op", "txid", "output_index", "height", "timestamp",
+    /// "seq", "signer", "comment" } }` (`last_write` only with a value).
     Json,
 }
 
@@ -198,7 +200,10 @@ impl Command {
             },
             (Some(k), OutputFormat::Json) => {
                 let ks = state.get(k);
-                let json = SingleKeyJson::from_state(k, ks);
+                let last_write = ks
+                    .and_then(|ks| ks.confirmed.as_ref())
+                    .and_then(|_| LastWriteJson::load(&name, k, min_confs));
+                let json = SingleKeyJson::from_state(k, ks, last_write);
                 println!("{}", serde_json::to_string(&json)?);
                 if ks.and_then(|ks| ks.confirmed.as_ref()).is_none() {
                     std::process::exit(1);
@@ -248,16 +253,87 @@ struct SingleKeyJson<'a> {
     key: &'a str,
     value: Option<&'a str>,
     pending: Vec<PendingOpJson<'a>>,
+    /// The confirmed write that produced `value`: who signed it, at what
+    /// sequence, where on chain, and any signed comment. Absent when the key
+    /// has no confirmed value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_write: Option<LastWriteJson>,
 }
 
+/// Provenance of a key's current confirmed value.
+#[derive(Serialize)]
+struct LastWriteJson {
+    op: &'static str,
+    txid: String,
+    output_index: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timestamp: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comment: Option<String>,
+}
+
+impl LastWriteJson {
+    /// The newest confirmed, verified write to `key`, from the history log.
+    /// Best effort: a failed history read leaves the field out rather than
+    /// failing a `get` whose value is already known.
+    fn load(db_name: &str, key: &str, min_confs: u32) -> Option<Self> {
+        // In-flight writes are pinned above confirmed ones, so a small page
+        // can hold only pending rows; read a few and take the first confirmed.
+        let page = load_history_page(
+            db_name,
+            min_confs,
+            Some(key),
+            None,
+            HistoryOrder::Desc,
+            Some(LAST_WRITE_PAGE),
+            0,
+            None,
+        )
+        .map_err(|e| tracing::debug!("reading {key:?}'s last write: {e:#}"))
+        .ok()?;
+        let e = page.entries.into_iter().find(|e| {
+            e.key == key
+                && e.verified == Some(true)
+                && matches!(e.status, HistoryStatus::Confirmed { .. })
+                && matches!(e.op, Op::Set | Op::SetL)
+        })?;
+        let comment = e.comment();
+        Some(Self {
+            op: e.op.as_str(),
+            txid: e.txid,
+            output_index: e.output_index,
+            height: e.height,
+            timestamp: e.timestamp,
+            seq: e.seq,
+            signer: e.signer,
+            comment,
+        })
+    }
+}
+
+/// How many history rows [`LastWriteJson::load`] reads to get past any
+/// in-flight writes pinned above the confirmed one.
+const LAST_WRITE_PAGE: u32 = 32;
+
 impl<'a> SingleKeyJson<'a> {
-    fn from_state(key: &'a str, ks: Option<&'a KeyState>) -> Self {
+    fn from_state(
+        key: &'a str,
+        ks: Option<&'a KeyState>,
+        last_write: Option<LastWriteJson>,
+    ) -> Self {
         Self {
             key,
             value: ks.and_then(|ks| ks.confirmed.as_deref()),
             pending: ks
                 .map(|ks| ks.pending.iter().map(PendingOpJson::from).collect())
                 .unwrap_or_default(),
+            last_write,
         }
     }
 }

@@ -26,6 +26,11 @@ pub(crate) struct Command {
     /// an owner or writer grant here.
     #[arg(long = "as", value_name = "SIGNER_DB", global = true)]
     signer: Option<String>,
+
+    /// A one-line comment to sign into the memo, above the command (why a
+    /// value changed, who asked). Readers see it in `zkv history`.
+    #[arg(long, global = true)]
+    comment: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -92,20 +97,21 @@ impl Command {
     pub(crate) fn run(self, db: Option<String>) -> anyhow::Result<()> {
         let name = resolve_db(db.as_deref())?;
         let signer = self.signer.as_deref();
+        let comment = self.comment.as_deref();
         match self.action {
             Action::Set(a) => {
                 // Auto-promote to SETL for empty / newline-containing values;
                 // see `commands/set.rs` for the rationale.
                 let op = Op::set_for_value(&a.value);
-                write_and_print(&name, signer, op, &a.key, Some(&a.value))
+                write_and_print(&name, signer, op, &a.key, Some(&a.value), comment)
             }
-            Action::Del(a) => write_and_print(&name, signer, Op::Del, &a.key, None),
+            Action::Del(a) => write_and_print(&name, signer, Op::Del, &a.key, None, comment),
             Action::Owner(o) => match o.action {
                 OwnerAction::Add { pubkey } => {
-                    manage_and_print(&name, signer, Op::OwnerAdd, &pubkey, None)
+                    manage_and_print(&name, signer, Op::OwnerAdd, &pubkey, None, comment)
                 }
                 OwnerAction::Remove { pubkey } => {
-                    manage_and_print(&name, signer, Op::OwnerDel, &pubkey, None)
+                    manage_and_print(&name, signer, Op::OwnerDel, &pubkey, None, comment)
                 }
             },
             Action::Writer(w) => match w.action {
@@ -122,13 +128,14 @@ impl Command {
                         Op::WriterAdd,
                         &pubkey,
                         Some(&scope.to_wire()),
+                        comment,
                     )
                 }
                 WriterAction::Remove { pubkey } => {
-                    manage_and_print(&name, signer, Op::WriterDel, &pubkey, None)
+                    manage_and_print(&name, signer, Op::WriterDel, &pubkey, None, comment)
                 }
             },
-            Action::Finalize => manage_and_print(&name, signer, Op::Finalize, "", None),
+            Action::Finalize => manage_and_print(&name, signer, Op::Finalize, "", None, comment),
         }
     }
 }

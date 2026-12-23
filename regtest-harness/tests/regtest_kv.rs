@@ -290,7 +290,15 @@ async fn regtest_kv_lifecycle() {
     let delegated_txid = zkv
         .ok_online(
             Some(DB),
-            &["set", "delegated", "by-writer", "--as", DELEGATE],
+            &[
+                "set",
+                "delegated",
+                "by-writer",
+                "--as",
+                DELEGATE,
+                "--comment",
+                " via the delegate",
+            ],
         )
         .expect("set --as delegate")
         .trim()
@@ -314,6 +322,28 @@ async fn regtest_kv_lifecycle() {
         .clone();
     assert_eq!(delegated["signer"], delegate_key.as_str(), "{delegated}");
     assert_eq!(delegated["verified"].as_bool(), Some(true), "{delegated}");
+    // The signed comment rides with the write, in history and in `get`'s
+    // provenance of the current value.
+    assert_eq!(delegated["comment"], " via the delegate", "{delegated}");
+    let got: Value = serde_json::from_str(
+        &zkv.ok_online(
+            Some(DB),
+            &[
+                "get",
+                "delegated",
+                "--confirmations",
+                "1",
+                "--output",
+                "json",
+            ],
+        )
+        .expect("get --output json"),
+    )
+    .expect("get JSON parses");
+    assert_eq!(got["value"], "by-writer", "{got}");
+    assert_eq!(got["last_write"]["signer"], delegate_key.as_str(), "{got}");
+    assert_eq!(got["last_write"]["comment"], " via the delegate", "{got}");
+    assert!(got["last_write"]["seq"].is_u64(), "{got}");
     // The grant is CREATE,UPDATE: a delete is out of scope, and the write path
     // refuses it before paying for a memo readers would drop.
     let out_of_scope = zkv

@@ -166,8 +166,9 @@ signature. The signature covers
 
 `SET`/`SETL` are semantically identical; the signature commits to the opcode
 string, so signatures aren't interchangeable. An optional signed first-line
-`#comment` may precede the header (bound via SHA-256 into the domain; not yet
-surfaced in CLI/GUI).
+`#comment` may precede the header (bound via SHA-256 into the domain). Write
+one with `--comment` on `set`, `del` and `sign` (`WriteOp::with_comment` in the
+library); it shows in `zkv history` and in `get --output json`'s `last_write`.
 
 **Roles.** Owners write any key and manage the registry (the last owner can't be
 removed). Writers write only within their scope: `CREATE` (new key), `UPDATE`

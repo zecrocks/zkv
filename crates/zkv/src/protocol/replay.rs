@@ -116,6 +116,15 @@ pub struct HistoryEntry {
     pub output_value: Option<u64>,
 }
 
+impl HistoryEntry {
+    /// The signed first-line comment on this write's memo, if it carries one
+    /// (the leading `#` and the newline stripped). `None` without a memo, as
+    /// for a pending entry whose memo was not cached locally.
+    pub fn comment(&self) -> Option<String> {
+        super::parse_text_memo(self.memo.as_deref()?)?.comment
+    }
+}
+
 /// A page of a database's write history plus its single authorized signer.
 ///
 /// `entries` is one page (newest-first; in-flight pinned above confirmed).
