@@ -94,7 +94,7 @@ send <addr> <amount>     plain ZEC transfer
 # roles (owner-only registry)
 roles
 roles owner  add|remove <pubkey>
-roles writer add <pubkey> <scope> | remove <pubkey>
+roles writer add <pubkey> <scope> [--prefix <p>] | remove <pubkey>
 
 # admin (owner-only)
 admin finalize            permanently seal the db
@@ -138,7 +138,7 @@ ZKV0 SETL      <key> <byte_len>      length-framed form (empty / multiline)
 ZKV0 DEL       <key>
 ZKV0 OWNERADD  <pubkey>              owner only; grant owner
 ZKV0 OWNERDEL  <pubkey>              owner only; revoke owner (last owner kept)
-ZKV0 WRITERADD <pubkey> <scope>      owner only; grant/overwrite scoped writer
+ZKV0 WRITERADD <pubkey> <scope> [<prefix>]  owner only; grant/overwrite scoped writer
 ZKV0 WRITERDEL <pubkey>              owner only; revoke writer
 ZKV0 FINALIZE                        owner only; seal db; all later writes drop
 ZKV0 VERSION   <n> <flags>           owner only; gate client epoch (honor-only)
@@ -189,6 +189,11 @@ The target can be watch-only, so the hot machine holds only a small funding
 wallet's seed; losing it costs one `roles writer remove`. `--as` works on `set`,
 `del`, `sign`, `roles owner|writer` and `admin finalize`; in the library it is
 `Database::signing_as`.
+
+A grant can be confined to a key prefix: `roles writer add zkvid1… CREATE,UPDATE
+--prefix names/bob` lets that key write `names/bob` and anything under
+`names/bob/`, but not `names/bobby` or any other key (prefixes match whole `/`
+segments). Owners are never confined.
 
 **Read.** Filter memos to the UFVK and the database's pool, drop bad signatures,
 sort by `(mined_height, txid, output_index)`, replay SET/DEL into a map, but

@@ -3,7 +3,7 @@ use clap::{Args, Subcommand};
 use crate::{
     commands::{connection_args::ConnectionCliArgs, signer_args::SignerArgs},
     data::resolve_db,
-    db::Scope,
+    db::{KeyPrefix, Scope},
     ui,
 };
 
@@ -37,6 +37,12 @@ struct AddArgs {
     /// DESTROY = delete a key.
     scope: String,
 
+    /// Confine the grant to one key prefix, matched on whole `/` segments:
+    /// `--prefix users/alice` covers `users/alice` and `users/alice/…`, not
+    /// `users/alicex`. Without it the writer may write any key its scope allows.
+    #[arg(long, value_name = "PREFIX")]
+    prefix: Option<String>,
+
     #[command(flatten)]
     connection: ConnectionCliArgs,
 
@@ -61,13 +67,7 @@ impl Command {
         let name = resolve_db(db.as_deref())?;
         match self.action {
             Action::Add(a) => {
-                let scope = Scope::parse(&a.scope).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "invalid scope {:?}: expected a comma-separated subset of \
-                         CREATE,UPDATE,DESTROY",
-                        a.scope,
-                    )
-                })?;
+                let scope = parse_writer_scope(&a.scope, a.prefix.as_deref())?;
                 let database = a.signer.open(&name, a.connection.into_inner())?;
                 ui::arrow(format!(
                     "{} {} [{}]  {}",
@@ -94,5 +94,30 @@ impl Command {
             }
         }
         Ok(())
+    }
+}
+
+/// Parse a writer grant from the CLI's two inputs: the capability list and an
+/// optional `--prefix`. Shared by `roles writer add` and `sign writer add`.
+pub(crate) fn parse_writer_scope(scope: &str, prefix: Option<&str>) -> anyhow::Result<Scope> {
+    let caps = Scope::parse(scope)
+        .filter(|s| s.prefix().is_none())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid scope {scope:?}: expected a comma-separated subset of \
+                 CREATE,UPDATE,DESTROY"
+            )
+        })?;
+    match prefix {
+        None => Ok(caps),
+        Some(p) => {
+            let prefix = KeyPrefix::normalize(p).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid prefix {p:?}: expected a key path such as users/alice \
+                     (no whitespace, no empty segment; leave --prefix out to allow every key)"
+                )
+            })?;
+            Ok(caps.with_prefix(prefix))
+        }
     }
 }

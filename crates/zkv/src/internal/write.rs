@@ -21,8 +21,8 @@ use crate::{
         pending::{self, PendingEntry},
         protocol::{
             bind_comment, build_init_memo, build_memo_with_comment, parse_pubkey, pubkey_bech32,
-            sign_command, signed_init_payload, signed_payload, signing_domain, InitState, Op,
-            PendingOp, ReplayResult, VersionState,
+            sign_command, signed_init_payload, signed_payload, signing_domain, DataWrite,
+            InitState, Op, PendingOp, ReplayResult, VersionState,
         },
         state::{load_state, INIT_CONFIRMATIONS},
     },
@@ -310,7 +310,13 @@ pub fn prepare(
         .state
         .get(key)
         .is_some_and(|ks| ks.confirmed.is_some());
-    if !result.auth.may_write(&signer_hex, op, key_exists) {
+    let write = DataWrite {
+        signer: &signer_hex,
+        op,
+        key,
+        key_exists,
+    };
+    if !result.auth.may_write(&write) {
         anyhow::bail!(WriteError::UnauthorizedData {
             op: op.as_str().to_owned(),
             key: key.to_owned(),
@@ -483,7 +489,13 @@ pub fn prepare_batch(
     for item in plan {
         // Authorization pre-check per op, judged against existence as of this op
         // (so a create earlier in the batch makes a later write an update).
-        if !result.auth.may_write(&signer_hex, item.op, item.key_exists) {
+        let write = DataWrite {
+            signer: &signer_hex,
+            op: item.op,
+            key: &item.key,
+            key_exists: item.key_exists,
+        };
+        if !result.auth.may_write(&write) {
             anyhow::bail!(WriteError::UnauthorizedData {
                 op: item.op.as_str().to_owned(),
                 key: item.key.clone(),

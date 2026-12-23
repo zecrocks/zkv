@@ -77,7 +77,13 @@ pub const SAFE_DEPTH: u32 = 100;
 /// `INIT`/`SET` rows as confirmed; under `ZKV0` those same on-chain memos parse
 /// as `UnsupportedVersion` (ver 1 > our epoch 0) and must be dropped, so the
 /// stale projection has to be rebuilt from the chain rather than trusted.
-const SCHEMA_VERSION: u32 = 12;
+/// v13 carries no layout change either: it forces a wipe once writer grants can
+/// be confined to a key prefix (`WRITERADD <pubkey> <caps> <prefix>`). A build
+/// that predates prefixes dropped such a grant as `InvalidScope`, and with it
+/// every write the grant authorized, so its deep projection would be missing
+/// both and has to be rebuilt from the chain. The `auth.role` column stores the
+/// scope's wire form, which now includes the prefix.
+const SCHEMA_VERSION: u32 = 13;
 
 const META_INIT_STATE: &str = "init_state";
 const META_WATERMARK_HEIGHT: &str = "watermark_height";
@@ -2312,6 +2318,65 @@ mod tests {
             }
             other => panic!("expected writer, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn promote_confines_a_prefixed_writer_and_persists_its_prefix() {
+        let (root_sk, root_pk) = keypair();
+        let (w_sk, w_pk) = keypair_from(0x51);
+        let addr = "zkv1test1";
+        let mut conn = fresh();
+        let row = |h: u32, memo_text: String| PromoteRow {
+            mined_height: h,
+            txid: synth_txid(h as u8),
+            output_index: 0,
+            block_time: None,
+            memo_text,
+        };
+        promote(
+            &mut conn,
+            &[
+                row(100, init_memo_text(&root_sk, addr)),
+                row(
+                    101,
+                    op_memo_text(
+                        &root_sk,
+                        addr,
+                        Op::WriterAdd,
+                        &pubkey_bech32(&w_pk),
+                        Some("CREATE,UPDATE users/alice"),
+                    ),
+                ),
+                row(
+                    102,
+                    op_memo_text(&w_sk, addr, Op::Set, "users/alice/bio", Some("hi")),
+                ),
+                row(
+                    103,
+                    op_memo_text(&w_sk, addr, Op::Set, "users/alicex", Some("no")),
+                ),
+                row(104, op_memo_text(&w_sk, addr, Op::Set, "other", Some("no"))),
+            ],
+            addr,
+            &root_pk,
+        )
+        .unwrap();
+
+        let seed = load_seed(&conn).unwrap();
+        match seed.auth.authority_of(&pubkey_bech32(&w_pk)) {
+            Some(crate::internal::protocol::Authority::Writer(scope)) => {
+                assert_eq!(scope.to_wire(), "CREATE,UPDATE users/alice");
+            }
+            other => panic!("expected writer, got {other:?}"),
+        }
+        assert_eq!(
+            seed.state
+                .get("users/alice/bio")
+                .and_then(|k| k.confirmed.as_deref()),
+            Some("hi")
+        );
+        assert!(!seed.state.contains_key("users/alicex"));
+        assert!(!seed.state.contains_key("other"));
     }
 
     #[test]

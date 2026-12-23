@@ -114,6 +114,10 @@ fn print_raw(
         println!("owner {owner}");
     }
     for (writer, scope) in writers {
+        // A confined grant prints as `<caps>@<prefix>` so every line keeps its
+        // column count (capabilities never contain `@`, so the first `@`
+        // splits them).
+        let scope = scope.replacen(' ', "@", 1);
         println!("writer {writer} {scope}");
     }
     for r in revoked {
@@ -125,11 +129,16 @@ fn print_raw(
         if r.was_owner {
             println!("revoked-owner {} {height} {by}", r.pubkey);
         } else {
-            let scope = if r.capabilities.is_empty() {
+            let mut scope = if r.capabilities.is_empty() {
                 "-".to_owned()
             } else {
                 r.capabilities.join(",")
             };
+            // `<caps>@<prefix>` for a confined grant, as on a `writer` line.
+            if let Some(p) = &r.prefix {
+                scope.push('@');
+                scope.push_str(p);
+            }
             println!("revoked-writer {} {scope} {height} {by}", r.pubkey);
         }
     }
@@ -174,7 +183,16 @@ fn print_pretty(
         println!("  {}", out::dim("(none)"));
     } else {
         for (writer, scope) in writers {
-            println!("  {}  {}", writer, out::cyan(scope));
+            // The wire form is `CAPS` or `CAPS <prefix>`.
+            match scope.split_once(' ') {
+                Some((caps, prefix)) => println!(
+                    "  {}  {}  {}",
+                    writer,
+                    out::cyan(caps),
+                    out::dim(&format!("under {prefix}/")),
+                ),
+                None => println!("  {}  {}", writer, out::cyan(scope)),
+            }
         }
     }
 
@@ -186,7 +204,10 @@ fn print_pretty(
             let scope = if r.was_owner || r.capabilities.is_empty() {
                 String::new()
             } else {
-                format!("  [{}]", r.capabilities.join(","))
+                match &r.prefix {
+                    Some(p) => format!("  [{}] under {p}/", r.capabilities.join(",")),
+                    None => format!("  [{}]", r.capabilities.join(",")),
+                }
             };
             let mut detail = match r.height {
                 Some(h) => format!("· revoked at {h}"),

@@ -360,6 +360,10 @@ pub struct RoleRow {
     /// Writer capability tokens (`CREATE`/`UPDATE`/`DESTROY`, canonical
     /// order). Empty for owners, who can write any key.
     pub capabilities: Vec<String>,
+    /// The key prefix a writer's grant is confined to; absent when it may
+    /// write any key (and for owners).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
     /// Mined height of the grant that established this role (the `INIT` for the
     /// creator, otherwise the `OWNERADD`/`WRITERADD`), or null if unmined or
     /// the grant couldn't be located.
@@ -382,6 +386,9 @@ pub struct RevokedRoleRow {
     pub pubkey: String,
     /// Writer capability tokens last held (empty for a revoked owner).
     pub capabilities: Vec<String>,
+    /// The key prefix the revoked writer's grant was confined to, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
     /// Mined height of the revoking management op, or null if unmined.
     pub height: Option<u32>,
     /// Block timestamp (unix seconds) of the revocation, or null.
@@ -2363,6 +2370,7 @@ fn roles_resp(
             role: "owner".to_owned(),
             pubkey: owner.to_owned(),
             capabilities: Vec::new(),
+            prefix: None,
             height: g.and_then(|g| g.height),
             timestamp: g.and_then(|g| g.timestamp),
             granted_by: g.and_then(|g| g.granted_by.clone()),
@@ -2377,6 +2385,7 @@ fn roles_resp(
                 .capabilities()
                 .map(|c| c.as_str().to_owned())
                 .collect(),
+            prefix: scope.prefix().map(|p| p.as_str().to_owned()),
             height: g.and_then(|g| g.height),
             timestamp: g.and_then(|g| g.timestamp),
             granted_by: g.and_then(|g| g.granted_by.clone()),
@@ -2388,6 +2397,7 @@ fn roles_resp(
             role: if r.was_owner { "owner" } else { "writer" }.to_owned(),
             pubkey: r.pubkey,
             capabilities: r.capabilities,
+            prefix: r.prefix,
             height: r.height,
             timestamp: r.timestamp,
             revoked_by: r.revoked_by,

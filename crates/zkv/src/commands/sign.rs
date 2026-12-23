@@ -1,9 +1,7 @@
-use anyhow::anyhow;
 use clap::{Args, Subcommand};
 
 use crate::{
     data::resolve_db,
-    db::Scope,
     internal::{
         protocol::Op,
         write::{manage_and_print, write_and_print},
@@ -88,6 +86,9 @@ enum WriterAction {
         pubkey: String,
         /// Capability scope: a comma-separated subset of CREATE,UPDATE,DESTROY.
         scope: String,
+        /// Confine the grant to one key prefix (whole `/` segments).
+        #[arg(long, value_name = "PREFIX")]
+        prefix: Option<String>,
     },
     /// Sign a WRITERDEL (revoke a writer entirely).
     Remove { pubkey: String },
@@ -115,13 +116,13 @@ impl Command {
                 }
             },
             Action::Writer(w) => match w.action {
-                WriterAction::Add { pubkey, scope } => {
-                    let scope = Scope::parse(&scope).ok_or_else(|| {
-                        anyhow!(
-                            "invalid scope {scope:?}: expected a comma-separated subset of \
-                             CREATE,UPDATE,DESTROY"
-                        )
-                    })?;
+                WriterAction::Add {
+                    pubkey,
+                    scope,
+                    prefix,
+                } => {
+                    let scope =
+                        crate::commands::writer::parse_writer_scope(&scope, prefix.as_deref())?;
                     manage_and_print(
                         &name,
                         signer,

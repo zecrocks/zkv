@@ -206,25 +206,59 @@ impl Capability {
     }
 }
 
-/// A writer's capability set, encoded on the wire as a comma-separated list
-/// (e.g. `CREATE,UPDATE`). Order-insensitive and de-duplicated; the canonical
-/// string form sorts capabilities `CREATE,UPDATE,DESTROY`.
+/// A writer's grant: a capability set, optionally confined to a key prefix.
+///
+/// On the wire it is a comma-separated capability list (e.g. `CREATE,UPDATE`),
+/// order-insensitive and de-duplicated, whose canonical form sorts the
+/// capabilities `CREATE,UPDATE,DESTROY`. A prefix-confined grant appends the
+/// prefix after one space: `CREATE,UPDATE users/alice`. See [`KeyPrefix`] for
+/// what a prefix matches.
+///
+/// A reader that predates prefixes parses `UPDATE users/alice` as an unknown
+/// capability and drops the whole grant (`InvalidScope`), so it can never read
+/// a confined grant as an unconfined one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Scope(BTreeSet<Capability>);
+pub struct Scope {
+    caps: BTreeSet<Capability>,
+    prefix: Option<KeyPrefix>,
+}
 
 impl Scope {
-    /// Build a scope from an iterator of capabilities.
+    /// Build an unconfined scope from an iterator of capabilities.
     pub fn from_caps<I: IntoIterator<Item = Capability>>(caps: I) -> Self {
-        Scope(caps.into_iter().collect())
+        Scope {
+            caps: caps.into_iter().collect(),
+            prefix: None,
+        }
     }
 
-    /// Parse a comma-separated scope string (`"CREATE,DESTROY"`). Whitespace
-    /// around tokens is tolerated. Returns `None` on any unrecognized token
-    /// or if the resulting scope is empty (an empty scope is meaningless;
-    /// use `WRITERDEL` to remove a writer).
+    /// Confine this scope to keys under `prefix`.
+    pub fn with_prefix(mut self, prefix: KeyPrefix) -> Self {
+        self.prefix = Some(prefix);
+        self
+    }
+
+    /// Parse a scope string: a comma-separated capability list
+    /// (`"CREATE,DESTROY"`), optionally followed by one space and a key prefix.
+    /// Whitespace around capability tokens is tolerated. Returns `None` on any
+    /// unrecognized token, an empty capability set (an empty scope is
+    /// meaningless; use `WRITERDEL` to remove a writer), or an invalid prefix.
     pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        // The capability list ends at the first whitespace that isn't padding
+        // around a comma (`UPDATE , CREATE` is one list); what follows it is
+        // the prefix.
+        let split = s.char_indices().find(|&(i, c)| {
+            c.is_whitespace()
+                && !s[..i].trim_end().ends_with(',')
+                && !s[i..].trim_start().starts_with(',')
+        });
+        let (caps_str, prefix) = match split {
+            Some((i, _)) => (&s[..i], Some(KeyPrefix::parse(s[i..].trim())?)),
+            None => (s, None),
+        };
         let mut caps = BTreeSet::new();
-        for tok in s.split(',') {
+        for tok in caps_str.split(',') {
             let tok = tok.trim();
             if tok.is_empty() {
                 continue;
@@ -234,24 +268,96 @@ impl Scope {
         if caps.is_empty() {
             return None;
         }
-        Some(Scope(caps))
+        Some(Scope { caps, prefix })
     }
 
-    /// Canonical wire form: capabilities sorted and comma-joined, no spaces.
+    /// Canonical wire form: capabilities sorted and comma-joined, no spaces,
+    /// then ` <prefix>` when the grant is confined.
     pub fn to_wire(&self) -> String {
-        self.0
+        let caps = self
+            .caps
             .iter()
             .map(|c| c.as_str())
             .collect::<Vec<_>>()
-            .join(",")
+            .join(",");
+        match &self.prefix {
+            Some(p) => format!("{caps} {}", p.as_str()),
+            None => caps,
+        }
+    }
+
+    /// The capabilities alone, canonical (`CREATE,UPDATE`), without the prefix.
+    pub fn caps_wire(&self) -> String {
+        Scope::from_caps(self.capabilities()).to_wire()
+    }
+
+    /// The key prefix this grant is confined to, if any.
+    pub fn prefix(&self) -> Option<&KeyPrefix> {
+        self.prefix.as_ref()
+    }
+
+    /// Whether `key` lies inside this grant's prefix (always, when unconfined).
+    pub fn covers_key(&self, key: &str) -> bool {
+        self.prefix.as_ref().is_none_or(|p| p.matches(key))
     }
 
     pub fn contains(&self, cap: Capability) -> bool {
-        self.0.contains(&cap)
+        self.caps.contains(&cap)
     }
 
     pub fn capabilities(&self) -> impl Iterator<Item = Capability> + '_ {
-        self.0.iter().copied()
+        self.caps.iter().copied()
+    }
+}
+
+/// The key prefix a writer's grant is confined to. Keys are paths whose
+/// segments are separated by `/`, and a prefix matches whole segments: the
+/// prefix `users/alice` covers the key `users/alice` itself and every key under
+/// `users/alice/`, but not `users/alicex`. So a grant of a name cannot be
+/// stretched over a longer name that happens to start with it.
+///
+/// A prefix is non-empty, has no leading or trailing `/`, no empty segment
+/// (`a//b`), and no whitespace or control character. The parser accepts only
+/// that canonical form, so one grant has exactly one wire spelling;
+/// [`KeyPrefix::normalize`] is the lenient form for user input.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct KeyPrefix(String);
+
+impl KeyPrefix {
+    /// Parse a canonical prefix, or `None` if it isn't one.
+    pub fn parse(s: &str) -> Option<Self> {
+        if s.is_empty()
+            || s.chars().any(|c| c.is_whitespace() || c.is_control())
+            || s.split('/').any(str::is_empty)
+        {
+            return None;
+        }
+        Some(KeyPrefix(s.to_owned()))
+    }
+
+    /// Lenient parse for user input: trims surrounding whitespace and any
+    /// leading or trailing `/` (so `users/alice/` means `users/alice`), then
+    /// requires the canonical form. An input that is empty once trimmed (`/`)
+    /// is refused rather than read as "every key": an unconfined grant is
+    /// written by leaving the prefix out.
+    pub fn normalize(s: &str) -> Option<Self> {
+        Self::parse(s.trim().trim_matches('/'))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether `key` is the prefix itself or lies under it on a `/` boundary.
+    pub fn matches(&self, key: &str) -> bool {
+        key.strip_prefix(self.0.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    }
+}
+
+impl fmt::Display for KeyPrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
@@ -489,6 +595,8 @@ pub enum DropReason {
     StaleVersion,
     /// A data op outside the writer's scope (lacks the needed capability).
     OutOfScope { capability: Capability },
+    /// A data op on a key outside the writer's prefix.
+    OutOfPrefix,
     /// A management op (`OWNER*`/`WRITER*`) not signed by a current owner.
     NotOwner,
     /// An `OWNERDEL` that would remove the last remaining owner.
@@ -559,6 +667,7 @@ impl fmt::Display for DropReason {
             DropReason::OutOfScope { capability } => {
                 write!(f, "writer scope lacks {}", capability.as_str())
             }
+            DropReason::OutOfPrefix => write!(f, "key is outside the writer's prefix"),
             DropReason::NotOwner => write!(f, "management op not signed by an owner"),
             DropReason::LastOwnerProtected => write!(f, "attempt to remove the last owner"),
             DropReason::WriterTargetIsOwner => write!(f, "writer target is already an owner"),

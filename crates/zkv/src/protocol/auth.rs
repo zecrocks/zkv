@@ -41,45 +41,41 @@ impl AuthRegistry {
         }
     }
 
-    /// Whether `signer` may perform data op `op`, returning the standardized
-    /// [`DropReason`] when not. Owners may always write; writers are checked
-    /// against their scope and the create-vs-update distinction (judged
-    /// against `key_exists`, the *confirmed* existence of the target key).
-    pub fn authorize(&self, signer: &str, op: Op, key_exists: bool) -> Result<(), DropReason> {
-        match self.authority_of(signer) {
+    /// Whether a data write may be applied, returning the standardized
+    /// [`DropReason`] when not. Owners may always write. A writer is checked
+    /// against its prefix (when the grant has one), then its capabilities and
+    /// the create-vs-update distinction (judged against `key_exists`, the
+    /// *confirmed* existence of the target key).
+    ///
+    /// This is the one place that says what a role may write; every caller
+    /// (replay, the snapshot promote, the write-side pre-check) goes through it.
+    pub fn authorize(&self, w: &DataWrite<'_>) -> Result<(), DropReason> {
+        match self.authority_of(w.signer) {
             Some(Authority::Owner) => Ok(()),
-            Some(Authority::Writer(scope)) => match op {
-                Op::Set | Op::SetL => {
-                    let cap = if key_exists {
-                        Capability::Update
-                    } else {
-                        Capability::Create
-                    };
-                    if scope.contains(cap) {
-                        Ok(())
-                    } else {
-                        Err(DropReason::OutOfScope { capability: cap })
-                    }
+            Some(Authority::Writer(scope)) => {
+                let cap = match w.op {
+                    Op::Set | Op::SetL if w.key_exists => Capability::Update,
+                    Op::Set | Op::SetL => Capability::Create,
+                    Op::Del => Capability::Destroy,
+                    _ => return Err(DropReason::NoWriteAuthority),
+                };
+                if !scope.covers_key(w.key) {
+                    return Err(DropReason::OutOfPrefix);
                 }
-                Op::Del => {
-                    if scope.contains(Capability::Destroy) {
-                        Ok(())
-                    } else {
-                        Err(DropReason::OutOfScope {
-                            capability: Capability::Destroy,
-                        })
-                    }
+                if scope.contains(cap) {
+                    Ok(())
+                } else {
+                    Err(DropReason::OutOfScope { capability: cap })
                 }
-                _ => Err(DropReason::NoWriteAuthority),
-            },
+            }
             None => Err(DropReason::NoWriteAuthority),
         }
     }
 
     /// Boolean shorthand for [`AuthRegistry::authorize`], for hot-path callers
     /// (the write-side pre-check) that don't need the reason.
-    pub fn may_write(&self, signer: &str, op: Op, key_exists: bool) -> bool {
-        self.authorize(signer, op, key_exists).is_ok()
+    pub fn may_write(&self, w: &DataWrite<'_>) -> bool {
+        self.authorize(w).is_ok()
     }
 
     /// Promote `pubkey_bech32` to owner. Clears any prior writer scope: an owner
@@ -148,6 +144,18 @@ impl AuthRegistry {
             _ => Ok(()),
         }
     }
+}
+
+/// One data write (`SET`/`SETL`/`DEL`) as the authorization check sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct DataWrite<'a> {
+    /// The recovered signer, canonical `zkvid1…`.
+    pub signer: &'a str,
+    pub op: Op,
+    pub key: &'a str,
+    /// Whether the key has a confirmed value, which separates CREATE from
+    /// UPDATE.
+    pub key_exists: bool,
 }
 
 /// Canonicalize a pubkey string (as carried in a management memo's target

@@ -757,7 +757,13 @@ pub fn decide(
             if !init.is_initialized() {
                 return RowOutcome::Dropped(DropReason::NotInitialized);
             }
-            if let Err(reason) = auth.authorize(signer_hex, op, key_exists) {
+            let write = DataWrite {
+                signer: signer_hex,
+                op,
+                key,
+                key_exists,
+            };
+            if let Err(reason) = auth.authorize(&write) {
                 return RowOutcome::Dropped(reason);
             }
             applied_or_pending
@@ -1305,6 +1311,8 @@ pub struct RevokedRole {
     /// Capability tokens the writer last held (`CREATE`/`UPDATE`/`DESTROY`,
     /// canonical order). Empty for a revoked owner.
     pub capabilities: Vec<String>,
+    /// The key prefix the writer's grant was confined to, if any.
+    pub prefix: Option<String>,
     /// Mined height of the revoking management op, or `None` if unmined.
     pub height: Option<u32>,
     /// Block timestamp (unix seconds) of the revocation, or `None`.
@@ -1326,6 +1334,7 @@ pub fn revoked_roles(audit: &AuditResult) -> Vec<RevokedRole> {
     struct Held {
         was_owner: bool,
         capabilities: Vec<String>,
+        prefix: Option<String>,
     }
     let mut held: BTreeMap<String, Held> = BTreeMap::new();
     let mut tombstones: BTreeMap<String, RevokedRole> = BTreeMap::new();
@@ -1343,6 +1352,7 @@ pub fn revoked_roles(audit: &AuditResult) -> Vec<RevokedRole> {
                         Held {
                             was_owner: true,
                             capabilities: Vec::new(),
+                            prefix: None,
                         },
                     );
                     tombstones.remove(by);
@@ -1355,6 +1365,7 @@ pub fn revoked_roles(audit: &AuditResult) -> Vec<RevokedRole> {
                         Held {
                             was_owner: true,
                             capabilities: Vec::new(),
+                            prefix: None,
                         },
                     );
                     tombstones.remove(target);
@@ -1362,17 +1373,21 @@ pub fn revoked_roles(audit: &AuditResult) -> Vec<RevokedRole> {
             }
             Op::WriterAdd => {
                 if let Some(target) = row.key.as_deref() {
-                    let capabilities = row
-                        .value
-                        .as_deref()
-                        .and_then(Scope::parse)
+                    let scope = row.value.as_deref().and_then(Scope::parse);
+                    let capabilities = scope
+                        .as_ref()
                         .map(|s| s.capabilities().map(|c| c.as_str().to_owned()).collect())
                         .unwrap_or_default();
+                    let prefix = scope
+                        .as_ref()
+                        .and_then(|s| s.prefix())
+                        .map(|p| p.as_str().to_owned());
                     held.insert(
                         target.to_owned(),
                         Held {
                             was_owner: false,
                             capabilities,
+                            prefix,
                         },
                     );
                     tombstones.remove(target);
@@ -1387,6 +1402,7 @@ pub fn revoked_roles(audit: &AuditResult) -> Vec<RevokedRole> {
                                 pubkey: target.to_owned(),
                                 was_owner: prev.was_owner,
                                 capabilities: prev.capabilities,
+                                prefix: prev.prefix,
                                 height: row.mined_height,
                                 timestamp: row.timestamp,
                                 revoked_by: row.signer.clone(),

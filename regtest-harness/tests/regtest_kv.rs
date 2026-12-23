@@ -29,7 +29,8 @@
 //!  5. roles: WRITERADD/WRITERDEL management memos against a second
 //!     database's key, registry + revocation tombstone; between the two, that
 //!     database writes with `--as` (its key, its funds), is attributed in
-//!     history, and is refused out of scope and after revocation.
+//!     history, and is refused out of scope and after revocation. A re-grant
+//!     with `--prefix` lets it write under that prefix and nowhere else.
 //!  6. watch-only replica from the address alone reads the same state; a
 //!     duplicate import is refused.
 //!  7. shallow (db-less) read of the same key from the bare address.
@@ -383,6 +384,54 @@ async fn regtest_kv_lifecycle() {
         "a revoked writer's write must be refused, got ok={} stderr:\n{}",
         revoked.status_ok,
         revoked.stderr
+    );
+
+    // A prefix-confined grant: the delegate may write `names/delegate` and
+    // what lies under it, on whole `/` segments, and nothing else. The
+    // re-grant also clears the tombstone above.
+    zkv.ok_online(
+        Some(DB),
+        &[
+            "roles",
+            "writer",
+            "add",
+            &delegate_key,
+            "CREATE,UPDATE",
+            "--prefix",
+            "names/delegate/",
+        ],
+    )
+    .expect("roles writer add --prefix");
+    zebrad.generate_blocks(CONFIRM_BLOCKS).await.expect("mine");
+    wait_for(
+        || {
+            let roles = zkv.roles_raw(DB, 1)?;
+            Ok(has_line(
+                &roles,
+                &format!("writer {delegate_key} CREATE,UPDATE@names/delegate"),
+            ))
+        },
+        "prefixed writer grant visible in roles",
+    )
+    .await;
+    zkv.ok_online(
+        Some(DB),
+        &["set", "names/delegate/site", "inside", "--as", DELEGATE],
+    )
+    .expect("set inside the prefix --as delegate");
+    zebrad.generate_blocks(CONFIRM_BLOCKS).await.expect("mine");
+    wait_for_value(&zkv, DB, "names/delegate/site", Some("inside")).await;
+    let outside = zkv
+        .run_online(
+            Some(DB),
+            &["set", "names/delegatex", "outside", "--as", DELEGATE],
+        )
+        .expect("spawn out-of-prefix set");
+    assert!(
+        !outside.status_ok && outside.stderr.contains("not authorized"),
+        "a write outside the writer's prefix must be refused, got ok={} stderr:\n{}",
+        outside.status_ok,
+        outside.stderr
     );
 
     // ---- Phase 6: watch-only replica from the address alone ------------------------

@@ -89,8 +89,8 @@ use std::collections::HashSet;
 pub use crate::internal::funding::{FundingDirection, FundingResult, FundingTx};
 pub use crate::protocol::{
     AuditResult, AuditRow, AuthRegistry, Authority, BlockCap, BlockSet, DropReason, HistoryEntry,
-    HistoryResult, HistoryStatus, InitState, MemoFormat, ReplayResult, RevokedRole, RowOutcome,
-    Scope, VersionState, MAX_DB_VERSION,
+    HistoryResult, HistoryStatus, InitState, KeyPrefix, MemoFormat, ReplayResult, RevokedRole,
+    RowOutcome, Scope, VersionState, MAX_DB_VERSION,
 };
 
 use zcash_keys::keys::UnifiedFullViewingKey;
@@ -1507,8 +1507,9 @@ impl Database {
         self.do_manage(false, Op::OwnerDel, pubkey, None).await
     }
 
-    /// Grant (or overwrite) a scoped writer. `scope` is the capability set;
-    /// a later call replaces it wholesale. Owner-only. Returns the txid.
+    /// Grant (or overwrite) a scoped writer. `scope` is the capability set,
+    /// optionally confined to a key prefix ([`Scope::with_prefix`]); a later
+    /// call replaces it wholesale. Owner-only. Returns the txid.
     pub async fn grant_writer(&self, pubkey: &str, scope: &Scope) -> Result<String> {
         self.do_manage(false, Op::WriterAdd, pubkey, Some(scope.to_wire()))
             .await

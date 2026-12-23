@@ -5026,3 +5026,136 @@ fn seq_in_window_is_the_single_replay_protection_rule() {
     assert!(seq_in_window(Op::Version, "k", u64::MAX, &kv, &tgt));
     assert!(seq_in_window(Op::Finalize, "", u64::MAX, &kv, &tgt));
 }
+
+#[test]
+fn key_prefix_matches_whole_segments() {
+    let p = KeyPrefix::parse("users/alice").unwrap();
+    assert!(p.matches("users/alice"));
+    assert!(p.matches("users/alice/bio"));
+    assert!(!p.matches("users/alicex"));
+    assert!(!p.matches("users"));
+    assert!(!p.matches("users/bob"));
+    for bad in ["", "/", "/users", "users/", "a//b", "a b", "a\u{0}b"] {
+        assert!(KeyPrefix::parse(bad).is_none(), "{bad:?} must not parse");
+    }
+    // The lenient form trims slashes but still refuses "every key".
+    assert_eq!(
+        KeyPrefix::normalize(" /users/alice/ ").unwrap().as_str(),
+        "users/alice"
+    );
+    assert!(KeyPrefix::normalize("/").is_none());
+    assert!(KeyPrefix::normalize("").is_none());
+}
+
+#[test]
+fn scope_round_trips_a_prefix() {
+    let s = Scope::parse("UPDATE,CREATE users/alice").unwrap();
+    assert_eq!(s.to_wire(), "CREATE,UPDATE users/alice");
+    assert_eq!(s.caps_wire(), "CREATE,UPDATE");
+    assert_eq!(s.prefix().map(KeyPrefix::as_str), Some("users/alice"));
+    assert!(s.covers_key("users/alice/x"));
+    assert!(!s.covers_key("users/bob"));
+    // An unconfined scope covers every key.
+    assert!(Scope::parse("CREATE").unwrap().covers_key("anything"));
+    // A bad prefix, or more than one, fails the whole grant.
+    assert!(Scope::parse("CREATE users/").is_none());
+    assert!(Scope::parse("CREATE a b").is_none());
+}
+
+#[test]
+fn prefixed_writeradd_memo_round_trips_including_collapsed_newline() {
+    let (root_sk, _) = keypair();
+    let (_, w_pk) = keypair_from(0x52);
+    let target = pubkey_bech32(&w_pk);
+    let memo = op_memo(
+        &root_sk,
+        "zkv1test1",
+        Op::WriterAdd,
+        &target,
+        Some("CREATE users/alice"),
+    );
+    let cmd = parse_text_memo(&memo).unwrap();
+    assert_eq!(cmd.op, Op::WriterAdd);
+    assert_eq!(cmd.value.as_deref(), Some("CREATE users/alice"));
+    let collapsed = memo.replace('\n', " ");
+    let cmd = parse_text_memo(&collapsed).unwrap();
+    assert_eq!(cmd.value.as_deref(), Some("CREATE users/alice"));
+}
+
+#[test]
+fn prefixed_writer_is_confined_to_its_prefix() {
+    let (root_sk, root_pk) = keypair();
+    let (w_sk, w_pk) = keypair_from(0x53);
+    let addr = "zkv1test1";
+    let w = pubkey_bech32(&w_pk);
+    let res = replay_audit(
+        vec![
+            confirmed_entry(init_memo(&root_sk, addr)),
+            confirmed_entry(op_memo(
+                &root_sk,
+                addr,
+                Op::WriterAdd,
+                &w,
+                Some("CREATE,UPDATE,DESTROY names/bob"),
+            )),
+            confirmed_entry(op_memo(&w_sk, addr, Op::Set, "names/bob", Some("1"))),
+            confirmed_entry(op_memo(&w_sk, addr, Op::Set, "names/bob/mx", Some("2"))),
+            // A longer name that merely starts with the prefix is outside it.
+            confirmed_entry(op_memo(&w_sk, addr, Op::Set, "names/bobby", Some("3"))),
+            confirmed_entry(op_memo(&w_sk, addr, Op::Del, "names/alice", None)),
+            // The root owner is not confined by anyone's prefix.
+            confirmed_entry(op_memo(&root_sk, addr, Op::Set, "names/alice", Some("4"))),
+        ],
+        addr,
+        &root_pk,
+    );
+    assert_eq!(res.rows[2].outcome, RowOutcome::Applied);
+    assert_eq!(res.rows[3].outcome, RowOutcome::Applied);
+    assert_eq!(
+        res.rows[4].outcome,
+        RowOutcome::Dropped(DropReason::OutOfPrefix)
+    );
+    assert_eq!(
+        res.rows[5].outcome,
+        RowOutcome::Dropped(DropReason::OutOfPrefix)
+    );
+    assert_eq!(res.rows[6].outcome, RowOutcome::Applied);
+    assert!(!res.state.contains_key("names/bobby"));
+
+    // The write-side pre-check agrees with replay.
+    let write = |key| DataWrite {
+        signer: &w,
+        op: Op::Set,
+        key,
+        key_exists: false,
+    };
+    assert!(res.auth.may_write(&write("names/bob/www")));
+    assert!(!res.auth.may_write(&write("names/bobby")));
+}
+
+#[test]
+fn revoked_writer_keeps_its_prefix() {
+    let (root_sk, root_pk) = keypair();
+    let (_, w_pk) = keypair_from(0x54);
+    let addr = "zkv1test1";
+    let w = pubkey_bech32(&w_pk);
+    let audit = replay_audit(
+        vec![
+            confirmed_entry(init_memo(&root_sk, addr)),
+            confirmed_entry(op_memo(
+                &root_sk,
+                addr,
+                Op::WriterAdd,
+                &w,
+                Some("CREATE names/bob"),
+            )),
+            confirmed_entry(op_memo_v(&root_sk, addr, Op::WriterDel, &w, None, 1)),
+        ],
+        addr,
+        &root_pk,
+    );
+    let revoked = revoked_roles(&audit);
+    assert_eq!(revoked.len(), 1);
+    assert_eq!(revoked[0].capabilities, vec!["CREATE"]);
+    assert_eq!(revoked[0].prefix.as_deref(), Some("names/bob"));
+}
