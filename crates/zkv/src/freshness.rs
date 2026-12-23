@@ -45,8 +45,8 @@ const FRESH_WINDOW_SECS: u64 = 90 * 24 * 60 * 60;
 const BUILD_UNIX: u64 = parse_unix(env!("ZKV_BUILD_UNIX"));
 
 /// Mainnet anchor (height and its UTC timestamp) used to project
-/// [`crate::freshness::expiry_height()`], refreshed 2026-08-21 from an explorer:
-/// height 3,455,954 at 2026-08-21T20:26:39Z.
+/// [`crate::freshness::expiry_height()`], refreshed 2026-12-23 from an explorer:
+/// height 3,707,925 at 2026-12-23T18:41:20Z.
 ///
 /// To refresh: take a recent mainnet height and its timestamp from any
 /// explorer, e.g. `curl -s https://api.blockchair.com/zcash/stats` reports
@@ -55,13 +55,19 @@ const BUILD_UNIX: u64 = parse_unix(env!("ZKV_BUILD_UNIX"));
 /// tamper backstop, but the further the anchor is in the past the more the
 /// projection drifts: `check-build-freshness.py` fails a release once the
 /// anchor is more than 180 days old.
-const ANCHOR_HEIGHT: u32 = 3_455_954;
-const ANCHOR_UNIX: u64 = 1_787_343_999;
+///
+/// The anchor must sit above the last network upgrade that changed the block
+/// time, because the projection runs at a single rate ([`TARGET_BLOCK_SECS`]).
+/// When refreshing it, also refresh `OBSERVED_*` in the tests below, which
+/// check that rate against the real chain.
+const ANCHOR_HEIGHT: u32 = 3_707_925;
+const ANCHOR_UNIX: u64 = 1_798_051_280;
 
-/// Post-Blossom target block time (1152 blocks/day). Measured against the
-/// previous anchor the real average came out at 75.4 s, so the target is a good
-/// enough projection basis.
-const TARGET_BLOCK_SECS: u64 = 75;
+/// Target block time, taken from the consensus crate: 25 seconds since NU7
+/// (mainnet height 3,543,405), 75 before it. A rate slower than the chain's
+/// real one makes the projected height arrive early and flags fresh builds as
+/// out of date, which is what the old hard-coded 75 did after NU7.
+const TARGET_BLOCK_SECS: u64 = zcash_protocol::consensus::NU8_TARGET_SPACING as u64;
 
 /// The wall-clock instant this build expires: compile time plus the window.
 pub const fn expiry_unix() -> u64 {
@@ -72,7 +78,11 @@ pub const fn expiry_unix() -> u64 {
 /// target block time. Saturates rather than wrapping, and never returns a
 /// height below the anchor.
 pub const fn expiry_height() -> u32 {
-    let expiry = expiry_unix();
+    projected_height(expiry_unix())
+}
+
+/// The mainnet height expected at `expiry` (unix seconds).
+const fn projected_height(expiry: u64) -> u32 {
     if expiry <= ANCHOR_UNIX {
         return ANCHOR_HEIGHT;
     }
@@ -154,6 +164,33 @@ mod tests {
         assert!(expiry_height() > ANCHOR_HEIGHT);
         let window_blocks = (FRESH_WINDOW_SECS / TARGET_BLOCK_SECS) as u32;
         assert!(expiry_height() >= ANCHOR_HEIGHT + window_blocks / 2);
+    }
+
+    /// An earlier mainnet block (NU8 activation) and its timestamp, from the
+    /// same explorer as the anchor.
+    const OBSERVED_HEIGHT: u32 = 3_685_000;
+    const OBSERVED_UNIX: u64 = 1_797_478_390;
+
+    #[test]
+    fn block_time_matches_the_observed_chain() {
+        let secs = (ANCHOR_UNIX - OBSERVED_UNIX) as f64;
+        let measured = secs / f64::from(ANCHOR_HEIGHT - OBSERVED_HEIGHT);
+        let target = TARGET_BLOCK_SECS as f64;
+        assert!(
+            (measured - target).abs() / target < 0.05,
+            "measured {measured:.1}s per block, projecting at {target}s"
+        );
+    }
+
+    #[test]
+    fn a_build_made_at_the_anchor_lasts_the_whole_window_by_height() {
+        // 90 days of 25-second blocks.
+        assert_eq!(
+            projected_height(ANCHOR_UNIX + FRESH_WINDOW_SECS),
+            ANCHOR_HEIGHT + 311_040
+        );
+        // Never below the anchor, however old the build.
+        assert_eq!(projected_height(0), ANCHOR_HEIGHT);
     }
 
     #[test]
