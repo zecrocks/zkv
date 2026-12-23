@@ -111,7 +111,7 @@
       <p class="sec-note">
         macOS builds are code-signed and notarized. Windows builds aren't signed
         yet, so SmartScreen will warn on first launch. The
-        <a href="https://github.com/zecrocks/zkv#install">install guide</a> covers
+        <a href="https://github.com/zecrocks/zkv#run">install guide</a> covers
         building from source.
       </p>
     </div>
@@ -217,7 +217,9 @@
         <h4 class="doc-sub">Chain as the source of truth</h4>
         <p>
           A "database" is a Unified Full Viewing Key plus a birthday height, living in
-          a single shielded pool (Orchard by default, or Sapling). A write is a
+          a single shielded pool: Ironwood for every new database. (Older Sapling
+          databases still work, but since NU8 no new funds can enter that pool, so new
+          ones are refused.) A write is a
           zero-value shielded output to the database's own address carrying a
           <code>Memo::Text</code> that begins with the wire magic <code>ZKV0</code>.
           Same-block ordering is <code>(mined_height, txid, output_index)</code>; last
@@ -253,11 +255,34 @@
         <p>
           The root (UFVK-derived) key becomes owner #1 when INIT confirms, and is the
           permanent <em>creator</em>. Owners may write anything and manage the
-          registry; writers are limited to a scope of CREATE / UPDATE / DESTROY.
+          registry; writers are limited to a scope of CREATE / UPDATE / DESTROY, and a
+          grant can be confined to a key prefix.
           Authorization is enforced identically by every reader (it's just replay), so
           it holds with no central server. An owner can <code>FINALIZE</code> the
           database, a one-way latch that seals it permanently.
         </p>
+        <h4 class="doc-sub">Writing as a delegated key</h4>
+        <p>
+          A writer is simply another database's root key. Once an owner grants its
+          <code>zkvid1…</code>, <code>--as &lt;signer-db&gt;</code> signs with that key
+          and pays the fee from that database's wallet. The machine doing the writing
+          never needs the owner's seed; the target can be watch-only there.
+        </p>
+        <pre class="wire"># on the owner's machine: allow names/bob and names/bob/…, not names/bobby
+zkv --db registry roles writer add zkvid1… CREATE,UPDATE --prefix names/bob
+# on the writer's machine
+zkv --db registry set names/bob/site example.org --as bob</pre>
+        <h4 class="doc-sub">Signed comments</h4>
+        <p>
+          A write can carry a one-line <code># comment</code> above its command. The
+          signature covers it, so it can't be added, changed, or stripped later. Write
+          one with <code>--comment</code>; it shows in <code>zkv history</code> and in
+          <code>zkv get &lt;key&gt; --output json</code>, next to who last wrote the
+          value and in which transaction.
+        </p>
+        <pre class="wire"># weekly price check
+ZKV0 SET zec_usd_price 1008.33
+[seq]&lt;sig&gt;</pre>
         <p class="callout">
           <strong>Privacy caveat:</strong> the address <em>is</em> a viewing key.
           Everyone you share it with can read all values, forever, with no forward
@@ -315,7 +340,7 @@
         <div class="op"><div class="op-head"><span class="op-name">OWNERDEL</span><span class="tag mgmt">Management</span></div><p>Revoke owner authority. The last owner can't be removed.</p><pre class="wire">ZKV0 OWNERDEL &lt;pubkey&gt;
 [seq]&lt;sig&gt;</pre><p class="op-auth">Owner-only.</p></div>
 
-        <div class="op"><div class="op-head"><span class="op-name">WRITERADD</span><span class="tag mgmt">Management</span></div><p>Grant (or overwrite) a scoped writer. Scope ⊆ CREATE,UPDATE,DESTROY.</p><pre class="wire">ZKV0 WRITERADD &lt;pubkey&gt; &lt;scope&gt;
+        <div class="op"><div class="op-head"><span class="op-name">WRITERADD</span><span class="tag mgmt">Management</span></div><p>Grant (or overwrite) a scoped writer. Scope ⊆ CREATE,UPDATE,DESTROY; an optional prefix confines it to keys under that path.</p><pre class="wire">ZKV0 WRITERADD &lt;pubkey&gt; &lt;scope&gt; [&lt;prefix&gt;]
 [seq]&lt;sig&gt;</pre><p class="op-auth">Owner-only.</p></div>
 
         <div class="op"><div class="op-head"><span class="op-name">WRITERDEL</span><span class="tag mgmt">Management</span></div><p>Revoke a writer entirely (all-or-nothing).</p><pre class="wire">ZKV0 WRITERDEL &lt;pubkey&gt;
@@ -337,7 +362,7 @@
 
       <div class="faq"><div class="faq-q">Can anyone read my data?</div><p>Yes, if they have your database's <code>zkv1…</code> address. The zkv address is a viewing key, so anyone you share it with can read every value, now and forever. There's no forward secrecy, so don't store secrets.</p></div>
 
-      <div class="faq"><div class="faq-q">Who can write?</div><p>Any authorized signer, broadcasting to the database's address. Owners may write any key; writers act within their CREATE / UPDATE / DESTROY scope. The creator (the root key that signs INIT) is the first authorized signer and becomes owner #1.</p></div>
+      <div class="faq"><div class="faq-q">Who can write?</div><p>Any authorized signer, broadcasting to the database's address. Owners may write any key; writers act within their CREATE / UPDATE / DESTROY scope, and only under their key prefix if the grant has one. The creator (the root key that signs INIT) is the first authorized signer and becomes owner #1.</p></div>
 
       <div class="faq"><div class="faq-q">Does each write cost money?</div><p>Yes. Every SET / DEL / INIT / management memo is one Zcash transaction with a ZIP-317 fee, real ZEC on mainnet. Fund the database's funding address first.</p></div>
 

@@ -45,6 +45,15 @@ zkv get zec_usd
 printed UA before broadcasting INIT. `--non-interactive` skips the ceremony and
 the funding poll. `--offline` skips sync for most commands.
 
+New databases use the Ironwood pool. New Sapling databases are refused on
+mainnet and testnet, because since NU8 no new funds can enter that pool and the
+database could never pay for a write. Existing Sapling databases still open,
+restore and write with the Sapling funds they hold.
+
+Upgrading from v0.1.0: run `zkv sync --rebuild` once per database. The older
+wallet cache does not open in this version; nothing is lost, it is rebuilt from
+the chain.
+
 The crate is published as `zcash_zkv` (the bare `zkv` name on crates.io belongs
 to an unrelated project); the library target and the CLI binary are both `zkv`.
 To depend on the database without the CLI and web UI:
@@ -67,17 +76,20 @@ State lives in `~/.zkv` on Linux (`~/Library/Application Support/zkv` on macOS,
 # databases
 init [name]              generate seed, create db
 restore [name]           restore admin db from phrase
-watch <zkv-addr> [name]  add view-only db
+watch <zkv-addr> [name]  add view-only db (--standalone: keep its own scan)
 list | use <name> | remove <name>
 
 # inspect
 show                     addr, funding UA, balance
 address [--view-key]     zkv1… (or uview1…)
 inspect <zkv-addr>       decode an address offline
-balance | sync
+balance
+sync [--rebuild]         catch up; --rebuild starts the local cache over
+migrate [--status]       adopt an older db into the wallet engine
+fleet status | join | leave | rebuild    manage the scan watch-only dbs share
 
 # read (auto-sync; --offline to skip)
-get [key]
+get [key]                --output json adds who last wrote it
 keys [glob]              * wildcard
 history [key] [--op ...] [--order asc|desc] [--limit N | --all]
 
@@ -89,6 +101,8 @@ shallow follow <key|glob>... [--depth N] [--interval S] [--address zkv1…]
 # write (auto-sync; --no-sync to skip)
 set <key> <value>        SET/SETL
 del <key>
+                         --comment <text>  sign a one-line note into the memo
+                         --as <signer-db>  sign and pay as a delegated key
 send <addr> <amount>     plain ZEC transfer
 
 # roles (owner-only registry)
@@ -278,7 +292,7 @@ skips it. Library consumers use `zkv::shallow::ShallowClient`
 
 ```toml
 [dependencies]
-zkv = { git = "https://github.com/zecrocks/zkv", default-features = false, features = ["transparent-inputs", "default-subscriber"] }
+zcash_zkv = { version = "0.2", default-features = false, features = ["transparent-inputs", "default-subscriber"] }
 ```
 
 ```rust
