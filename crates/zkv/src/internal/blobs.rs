@@ -19,7 +19,8 @@ use crate::{
 };
 
 /// Where Arweave files are read from, in the order tried. Each serves the raw
-/// bytes of a transaction, or of an item bundled inside one, at `/raw/<id>`.
+/// bytes of a transaction, or of an item bundled inside one, at `/raw/<id>`, and
+/// answers questions about it at `/graphql`.
 const GATEWAYS: &[&str] = &["https://arweave.net", "https://turbo-gateway.com"];
 
 /// Comma-separated replacement for [`GATEWAYS`].
@@ -27,6 +28,11 @@ const GATEWAYS_ENV: &str = "ZKV_ARWEAVE_GATEWAYS";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How many Arweave blocks deep a file has to be before it is anchored: about 20
+/// minutes. Gateways serve an upload well before Arweave has accepted it, and one
+/// that never makes it into a block disappears again.
+const ARWEAVE_CONFIRMATIONS: u64 = 10;
 
 /// Files downloaded at once.
 const FETCH_CONCURRENCY: usize = 4;
@@ -126,6 +132,47 @@ impl Fetcher {
             );
         }
         Err(anyhow!(failures.join("; ")))
+    }
+
+    /// Check that Arweave itself holds the file at `id`, not just a gateway.
+    ///
+    /// This protects whoever anchors a batch from their own haste. Replay cannot
+    /// depend on it, since readers would see different answers over time.
+    pub async fn check_permanent(&self, id: &str) -> anyhow::Result<()> {
+        let mut failures = Vec::new();
+        for gateway in &self.gateways {
+            match self.confirmations(gateway, id).await {
+                Ok(n) if n >= ARWEAVE_CONFIRMATIONS => return Ok(()),
+                Ok(n) => failures.push(format!(
+                    "{gateway}: {n} of {ARWEAVE_CONFIRMATIONS} confirmations"
+                )),
+                Err(e) => failures.push(format!("{gateway}: {e:#}")),
+            }
+        }
+        Err(anyhow!(failures.join("; ")))
+    }
+
+    /// How deep `id`, or the bundle that holds it, is buried. 0 if not mined.
+    async fn confirmations(&self, gateway: &str, id: &str) -> anyhow::Result<u64> {
+        let query = "query($id: ID!) { transaction(id: $id) { block { height } } \
+                     blocks(first: 1, sort: HEIGHT_DESC) { edges { node { height } } } }";
+        let answer: serde_json::Value = self
+            .client
+            .post(format!("{gateway}/graphql"))
+            .json(&serde_json::json!({ "query": query, "variables": { "id": id } }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = &answer["data"];
+        let tip = data["blocks"]["edges"][0]["node"]["height"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("no answer about the file"))?;
+        Ok(match data["transaction"]["block"]["height"].as_u64() {
+            Some(height) => (tip + 1).saturating_sub(height),
+            None => 0,
+        })
     }
 
     async fn fetch_from(
@@ -250,6 +297,35 @@ mod tests {
         assert!(error.contains("limit"), "{error}");
         let good = [&absent, &altered, &honest];
         assert_eq!(from(&good).fetch(&anchor).await.unwrap(), file);
+    }
+
+    #[tokio::test]
+    async fn a_file_is_permanent_once_arweave_has_buried_it() {
+        let answer = |block: &str| {
+            format!(
+                r#"{{"data":{{"transaction":{block},"blocks":{{"edges":[{{"node":{{"height":100}}}}]}}}}}}"#
+            )
+        };
+        for (block, permanent) in [
+            ("null", false),
+            (r#"{"block":null}"#, false),
+            (r#"{"block":{"height":92}}"#, false),
+            (r#"{"block":{"height":91}}"#, true),
+        ] {
+            // A gateway that fails is not the last word.
+            let broken = gateway("500 Internal Server Error", vec![]).await;
+            let fetcher = Fetcher {
+                client: reqwest::Client::builder().no_proxy().build().unwrap(),
+                gateways: vec![broken, gateway("200 OK", answer(block).into()).await],
+            };
+            let result = fetcher.check_permanent("id").await;
+            assert_eq!(result.is_ok(), permanent, "{block}: {result:?}");
+        }
+        let fetcher = Fetcher {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            gateways: vec![gateway("200 OK", br#"{"errors":[]}"#.to_vec()).await],
+        };
+        assert!(fetcher.check_permanent("id").await.is_err());
     }
 
     #[test]

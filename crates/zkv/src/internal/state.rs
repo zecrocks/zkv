@@ -26,12 +26,12 @@ use crate::{
         blobs::BlobStore,
         pending,
         protocol::{
-            history_entries_folding, history_entry_from_memo, management_counter, parse_batch_file,
-            parse_text_memo, payload_for, pubkey_bech32, recover_signer, render_memo_with_comment,
-            replay_audit_with_batches, replay_with_batches, AuditEntry, AuditResult, BatchAnchor,
-            BatchContext, BatchFiles, BatchVoid, Folder, HistoryEntry, HistoryResult,
-            HistoryStatus, InitState, MemoPosition, MemoRow, Op, ReplayEntry, ReplayResult,
-            VersionState, WriteStatus,
+            collect_voids, history_entries_folding, history_entry_from_memo, management_counter,
+            parse_batch_file, parse_text_memo, payload_for, pubkey_bech32, recover_signer,
+            render_memo_with_comment, replay_audit_with_batches, replay_with_batches, AuditEntry,
+            AuditResult, AuthRegistry, BatchAnchor, BatchContext, BatchFiles, BatchVoid, Folder,
+            HistoryEntry, HistoryResult, HistoryStatus, InitState, MemoPosition, MemoRow,
+            MinedMemo, NoBatchFiles, Op, ReplayEntry, ReplayResult, VersionState, WriteStatus,
         },
         snapshot::{self, PromoteRow, SeedKeys, SAFE_DEPTH},
     },
@@ -522,26 +522,55 @@ pub fn missing_batches(db_name: &str) -> anyhow::Result<Vec<BatchAnchor>> {
     Ok(load(db_name, 1, false, Some(&[]))?.missing)
 }
 
-/// The mined `VOID` memos in `decoded`. `settled_to` is the height up to which
-/// the snapshot may rely on one.
-fn collect_voids(
+/// The owner registry at the chain tip. It differs from a replay's own registry
+/// only when that replay halted at a batch whose file is missing.
+pub fn registry_at_tip(db_name: &str, min_confs: u32) -> anyhow::Result<AuthRegistry> {
+    let loaded = load(db_name, min_confs, false, Some(&[]))?;
+    Ok(match loaded.replay.halted {
+        Some(_) => loaded.tip_registry,
+        None => loaded.replay.auth,
+    })
+}
+
+/// [`collect_voids`] over the mined memos in `decoded`, which start where `snap`
+/// ends (at the beginning, without one). `settled_to` is the height up to which
+/// the snapshot may rely on a `VOID`. Empty when `decoded` has no batches.
+fn voids_in(
     decoded: &[DecodedRow],
+    snap: Option<&Connection>,
     receiver: &str,
+    pk: &secp256k1::PublicKey,
     tip: u32,
     min_confs: u32,
     settled_to: u32,
-) -> Vec<BatchVoid> {
-    decoded
-        .iter()
-        .filter_map(|row| {
-            let at = row.position();
-            let height = at.height?;
-            let confs = tip.saturating_sub(height).saturating_add(1);
-            let settled = height <= settled_to;
-            let confirmed = settled || confs >= min_confs;
-            BatchVoid::from_memo(&row.text, receiver, at, confirmed, settled)
+) -> anyhow::Result<(Vec<BatchVoid>, AuthRegistry)> {
+    let texts = || decoded.iter().map(|row| row.text.as_str());
+    if !texts()
+        .filter_map(parse_text_memo)
+        .any(|cmd| matches!(cmd.op, Op::Batch | Op::Void))
+    {
+        return Ok(Default::default());
+    }
+    let seed = match snap {
+        Some(snap) => {
+            let ids = touched_ids(texts(), &NoBatchFiles);
+            Some(snapshot::load_seed(snap, SeedKeys::Only(&ids))?)
+        }
+        None => None,
+    };
+    let memos = decoded.iter().filter_map(|row| {
+        let at = row.position();
+        let height = at.height?;
+        let confs = tip.saturating_sub(height).saturating_add(1);
+        let settled = height <= settled_to;
+        Some(MinedMemo {
+            text: &row.text,
+            at,
+            confirmed: settled || confs >= min_confs,
+            settled,
         })
-        .collect()
+    });
+    Ok(collect_voids(memos, seed, receiver, pk))
 }
 
 /// Like [`load_state`], but also returns the chain height the local wallet
@@ -567,6 +596,8 @@ struct Loaded {
     tip: u32,
     /// See [`missing_batches`].
     missing: Vec<BatchAnchor>,
+    /// See [`registry_at_tip`]. Only meaningful when `replay` halted.
+    tip_registry: AuthRegistry,
 }
 
 fn load(
@@ -693,7 +724,19 @@ fn load(
     // that names a batch already in the snapshot means the snapshot is wrong:
     // rebuild it, this time without that batch.
     let files = BlobStore::open(db_name)?;
-    let mut voids = collect_voids(&decoded, &receiver_hex, tip, min_confs, promote_cutoff);
+    let collect = |decoded: &[DecodedRow], snap: &Connection| {
+        let settled_to = promote_cutoff;
+        voids_in(
+            decoded,
+            Some(snap),
+            &receiver_hex,
+            &pk,
+            tip,
+            min_confs,
+            settled_to,
+        )
+    };
+    let (mut voids, mut tip_registry) = collect(&decoded, &snap)?;
     if snapshot::replayed_a_voided_batch(&snap, &voids)? {
         tracing::warn!("an owner voided an off-chain batch; rebuilding the snapshot without it");
         snapshot::wipe(&mut snap)?;
@@ -704,7 +747,7 @@ fn load(
             &snapshot::Watermark::default(),
             cfg.pool,
         )?;
-        voids = collect_voids(&decoded, &receiver_hex, tip, min_confs, promote_cutoff);
+        (voids, tip_registry) = collect(&decoded, &snap)?;
     }
     let batches = BatchContext {
         files: &files,
@@ -839,6 +882,7 @@ fn load(
         replay,
         tip,
         missing,
+        tip_registry,
     })
 }
 
@@ -942,7 +986,10 @@ pub fn load_history_page(
     )?;
     // As in `load`: a voided batch cannot be taken out of the snapshot in place.
     let files = BlobStore::open(db_name)?;
-    let mut voids = collect_voids(&decoded, &receiver_hex, tip, min_confs, 0);
+    let collect = |decoded: &[DecodedRow], snap: &Connection| {
+        voids_in(decoded, Some(snap), &receiver_hex, &pk, tip, min_confs, 0)
+    };
+    let (mut voids, _) = collect(&decoded, &snap)?;
     if snapshot::replayed_a_voided_batch(&snap, &voids)? {
         snapshot::wipe(&mut snap)?;
         decoded = scan_memos_past_watermark(
@@ -952,7 +999,7 @@ pub fn load_history_page(
             &snapshot::Watermark::default(),
             cfg.pool,
         )?;
-        voids = collect_voids(&decoded, &receiver_hex, tip, min_confs, 0);
+        (voids, _) = collect(&decoded, &snap)?;
     }
     // Seed the authorization registry / init flag / confirmed key-state from
     // the snapshot, then fold the live tail on top in chain order (below) so
@@ -1319,7 +1366,7 @@ pub fn load_audit(db_name: &str, min_confs: u32) -> anyhow::Result<AuditResult> 
     )?;
 
     let files = BlobStore::open(db_name)?;
-    let voids = collect_voids(&decoded, &receiver_hex, tip, min_confs, 0);
+    let (voids, _) = voids_in(&decoded, None, &receiver_hex, &pk, tip, min_confs, 0)?;
     let mut entries: Vec<AuditEntry> = Vec::new();
     for row in decoded {
         let is_mempool = row.mined_height.is_none_or(|h| h <= 0);

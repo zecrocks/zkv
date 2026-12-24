@@ -204,17 +204,9 @@ impl MemoPosition {
     }
 }
 
-/// A mined `VOID` memo, collected ahead of replay by [`BatchVoid::from_memo`].
-///
-/// A reader that lacks a batch's file has applied nothing after its anchor, so
-/// it judges a `VOID` by who owned the database at the anchor. Every other
-/// reader has to do the same, which is why these are looked up from the anchor
-/// instead of being applied where they stand.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BatchVoid {
-    pub txid: String,
-    pub output_index: u32,
-    pub signer: String,
+/// A mined memo, as [`collect_voids`] reads it.
+pub struct MinedMemo<'a> {
+    pub text: &'a str,
     pub at: MemoPosition,
     /// Deep enough for the reader's confirmation threshold.
     pub confirmed: bool,
@@ -222,36 +214,79 @@ pub struct BatchVoid {
     pub settled: bool,
 }
 
-impl BatchVoid {
-    /// Read a `VOID` out of a mined memo, if it is one.
-    pub fn from_memo(
-        text: &str,
-        receiver: &str,
-        at: MemoPosition,
-        confirmed: bool,
-        settled: bool,
-    ) -> Option<Self> {
-        let cmd = parse_text_memo(text).filter(|c| c.op == Op::Void)?;
-        let signer = recover_signer(&payload_for(receiver, &cmd), &cmd.sig_hex)?;
-        let (txid, output_index) = parse_void(&cmd.key, cmd.value.as_deref()?)?;
-        Some(BatchVoid {
-            txid,
-            output_index,
-            signer: pubkey_bech32(&signer),
-            at,
-            confirmed,
-            settled,
-        })
-    }
+/// A mined `VOID` signed by someone who owned the database at that point,
+/// collected ahead of replay by [`collect_voids`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchVoid {
+    /// The anchor it cancels.
+    pub txid: String,
+    pub output_index: u32,
+    pub at: MemoPosition,
+    /// See [`MinedMemo::confirmed`].
+    pub confirmed: bool,
+    /// See [`MinedMemo::settled`].
+    pub settled: bool,
+}
 
-    /// Whether this cancels the batch anchored at `anchor`, in a database that
-    /// `is_owner` describes as of that anchor.
-    pub(crate) fn cancels(&self, anchor: &MemoPosition, is_owner: impl Fn(&str) -> bool) -> bool {
+impl BatchVoid {
+    /// Whether this cancels the batch anchored at `anchor`.
+    pub(crate) fn cancels(&self, anchor: &MemoPosition) -> bool {
         self.txid == anchor.txid
             && self.output_index == anchor.output_index
             && self.at.is_after(anchor)
-            && is_owner(&self.signer)
     }
+}
+
+/// Find the `VOID`s that count among `memos` (mined, in chain order), and the
+/// registry once all of them have been replayed. `seed` is the state just before
+/// the first one.
+///
+/// This is what lets a reader get past a batch whose file is gone: a file holds
+/// data writes only ([`parse_batch_file`]), and no rule about who owns the
+/// database looks at data, so ownership is known at every point in the chain
+/// whether or not the files are. Every reader therefore agrees on who owned the
+/// database where a `VOID` stands. Letting a file, or a data write, change the
+/// registry would break that.
+pub fn collect_voids<'a>(
+    memos: impl IntoIterator<Item = MinedMemo<'a>>,
+    seed: Option<ReplayResult>,
+    receiver: &str,
+    pk: &secp256k1::PublicKey,
+) -> (Vec<BatchVoid>, AuthRegistry) {
+    let mut acc = seed.unwrap_or_default();
+    let folder = Folder::new(receiver, pk, BatchContext::NONE);
+    let mut voids = Vec::new();
+    for memo in memos {
+        let Some(cmd) = parse_text_memo(memo.text).filter(|c| !c.op.is_data() && c.op != Op::Batch)
+        else {
+            continue;
+        };
+        let row = MemoRow {
+            text: memo.text,
+            at: &memo.at,
+            status: &WriteStatus::Confirmed,
+            block_time: None,
+            paid: 0,
+        };
+        let mut honored = false;
+        folder.fold(&row, &mut acc, |_, outcome, _, _| {
+            honored = outcome == RowOutcome::Applied;
+        });
+        if cmd.op != Op::Void || !honored {
+            continue;
+        }
+        if let Some((txid, output_index)) = parse_void(&cmd.key, cmd.value.as_deref().unwrap_or(""))
+        {
+            voids.push(BatchVoid {
+                txid,
+                output_index,
+                at: memo.at,
+                confirmed: memo.confirmed,
+                settled: memo.settled,
+            });
+        }
+    }
+    (voids, acc.auth)
 }
 
 /// Where replay gets batch files from.
@@ -274,7 +309,7 @@ impl BatchFiles for NoBatchFiles {
 #[derive(Clone, Copy)]
 pub struct BatchContext<'a> {
     pub files: &'a dyn BatchFiles,
-    /// Every mined `VOID` in the stream, wherever it stands.
+    /// What [`collect_voids`] found in the stream, wherever it stands.
     pub voids: &'a [BatchVoid],
 }
 
@@ -302,11 +337,8 @@ impl BatchContext<'_> {
     pub(crate) fn voids_of<'v>(
         &'v self,
         at: &'v MemoPosition,
-        auth: &'v AuthRegistry,
     ) -> impl Iterator<Item = &'v BatchVoid> {
-        self.voids
-            .iter()
-            .filter(move |v| v.cancels(at, |signer| auth.is_owner(signer)))
+        self.voids.iter().filter(move |v| v.cancels(at))
     }
 
     /// Judge an anchor by its file alone.

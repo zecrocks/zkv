@@ -90,12 +90,14 @@ pub const SAFE_DEPTH: u32 = 100;
 ///
 /// v15 adds off-chain batches: the `batch` table, and `batch` / `batch_index` on
 /// `kv_history`, whose rows now include the ops of a batch file.
+/// v16 judges a `VOID` by the owners where it stands rather than at the anchor it
+/// names, so `batch` no longer records them.
 ///
 /// **Every new setting, and every new value of an old one, has to bump this
 /// again**, layout change or not: a build that does not know the setting still
 /// promotes the rows after it under rules that may be wrong, and it is this
 /// version that makes the newer build discard them.
-const SCHEMA_VERSION: u32 = 15;
+const SCHEMA_VERSION: u32 = 16;
 
 const META_INIT_STATE: &str = "init_state";
 const META_WATERMARK_HEIGHT: &str = "watermark_height";
@@ -203,13 +205,12 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS kv_history_by_key
             ON kv_history (key, mined_height, txid, output_index, batch_index);
-        -- Every off-chain batch replayed into this snapshot, with the owners as
-        -- of its anchor (comma-joined): what a later VOID of it is judged by.
+        -- Every off-chain batch replayed into this snapshot, so that a later VOID
+        -- of one is noticed.
         CREATE TABLE IF NOT EXISTS batch (
             txid TEXT NOT NULL,
             output_index INTEGER NOT NULL,
             mined_height INTEGER NOT NULL,
-            owners TEXT NOT NULL,
             PRIMARY KEY (txid, output_index)
         );
         -- Owner/writer registry projection. `pubkey_bech32` is a signer's
@@ -793,15 +794,15 @@ pub fn promote(
 /// Whether any of `voids` cancels a batch this snapshot has already replayed.
 /// There is no undoing one batch in place, so the caller wipes and rebuilds.
 pub fn replayed_a_voided_batch(conn: &Connection, voids: &[BatchVoid]) -> Result<bool> {
-    let mut stmt = conn
-        .prepare("SELECT mined_height, owners FROM batch WHERE txid = ?1 AND output_index = ?2")?;
+    let mut stmt =
+        conn.prepare("SELECT mined_height FROM batch WHERE txid = ?1 AND output_index = ?2")?;
     for void in voids {
-        let row: Option<(u32, String)> = stmt
+        let row: Option<u32> = stmt
             .query_row(rusqlite::params![void.txid, void.output_index], |r| {
-                Ok((r.get(0)?, r.get(1)?))
+                r.get(0)
             })
             .optional()?;
-        let Some((height, owners)) = row else {
+        let Some(height) = row else {
             continue;
         };
         let anchor = MemoPosition {
@@ -809,7 +810,7 @@ pub fn replayed_a_voided_batch(conn: &Connection, voids: &[BatchVoid]) -> Result
             txid: void.txid.clone(),
             output_index: void.output_index,
         };
-        if void.cancels(&anchor, |signer| owners.split(',').any(|o| o == signer)) {
+        if void.cancels(&anchor) {
             return Ok(true);
         }
     }
@@ -980,7 +981,7 @@ fn apply_row(
                     output_index: row.output_index,
                 };
                 let settled = |v: &BatchVoid| v.settled;
-                let verdict = match ctx.batches.voids_of(&at, &globals.auth).map(settled).max() {
+                let verdict = match ctx.batches.voids_of(&at).map(settled).max() {
                     None => ctx.batches.open(&anchor),
                     Some(true) => BatchVerdict::Voided,
                     Some(false) => return Ok(false),
@@ -994,13 +995,12 @@ fn apply_row(
                     return Ok(true);
                 };
                 tx.execute(
-                    "INSERT INTO batch (txid, output_index, mined_height, owners)
-                     VALUES (:t, :i, :h, :owners)",
+                    "INSERT INTO batch (txid, output_index, mined_height)
+                     VALUES (:t, :i, :h)",
                     named_params! {
                         ":t": &at.txid,
                         ":i": at.output_index,
                         ":h": row.mined_height,
-                        ":owners": globals.auth.owners().collect::<Vec<_>>().join(","),
                     },
                 )?;
                 for (i, text) in ops.iter().enumerate() {
@@ -1011,7 +1011,7 @@ fn apply_row(
                     apply_row(tx, ctx, row, Some(BatchOp { text, batch }), globals)?;
                 }
             }
-            // Acts at the anchor it names, not here (see `BatchVoid`).
+            // Acts at the anchor it names, not here (see `collect_voids`).
             Op::Void => {}
             Op::Version => {
                 // db-global meta change; not a per-key or registry event, so
@@ -1208,10 +1208,10 @@ fn write_meta_blob(tx: &Transaction<'_>, k: &str, v: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::internal::protocol::{
-        build_init_memo, build_memo, encode_batch_file, own_section, parse_text_memo,
-        pubkey_bech32, render_memo_text, replay_audit, replay_with_batches, sign_command,
-        signed_init_payload, signed_payload, signing_domain, verify_command, AuditEntry,
-        BatchFiles, ReplayEntry, RowOutcome, VERSION_WINDOW,
+        build_init_memo, build_memo, collect_voids, encode_batch_file, own_section,
+        parse_text_memo, pubkey_bech32, render_memo_text, replay_audit, replay_with_batches,
+        sign_command, signed_init_payload, signed_payload, signing_domain, verify_command,
+        AuditEntry, BatchFiles, MinedMemo, ReplayEntry, RowOutcome, VERSION_WINDOW,
     };
     use zcash_protocol::memo::Memo;
 
@@ -3305,9 +3305,16 @@ mod tests {
             output_index: row.output_index,
         };
         let void = |settled| {
-            let row = &rows[void_row];
-            let memo = &row.memo_text;
-            BatchVoid::from_memo(memo, addr, position(row), true, settled).unwrap()
+            let memos = rows.iter().map(|row| MinedMemo {
+                text: &row.memo_text,
+                at: position(row),
+                confirmed: true,
+                settled,
+            });
+            let (voids, _) = collect_voids(memos, None, addr, &pk);
+            assert_eq!(voids.len(), 1);
+            assert_eq!(voids[0].at, position(&rows[void_row]));
+            voids.into_iter().next().unwrap()
         };
 
         let held = Some(file);

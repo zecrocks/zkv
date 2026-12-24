@@ -316,6 +316,17 @@ zkv admin config min_write_zat 10000   # 0.0001 ZEC per open write</pre>
           the state from just before the batch and says so. If a file is lost for good,
           an owner cancels the batch with <code>VOID</code>.
         </p>
+        <p>These rules hold for every reader:</p>
+        <ul>
+          <li>A file can hold only <code>SET</code>, <code>SETL</code> and <code>DEL</code>. Roles, settings and everything else must be on chain, so who owns a database never depends on a file.</li>
+          <li>The memo must name an Arweave address. zkv downloads from nowhere else.</li>
+          <li>Any current owner can cancel a batch, at any time, even after <code>FINALIZE</code>. An owner who was removed can't, not even for batches they posted.</li>
+          <li>Turning <code>offchain</code> off stops later batches. Earlier ones still count, so their files are still needed.</li>
+        </ul>
+        <p>
+          One check is only the zkv client's: it won't post a batch until Arweave has
+          confirmed the file (about 20 minutes) and it downloads with the right hash.
+        </p>
         <pre class="wire">zkv admin config offchain on
 zkv admin batch build writes.jsonl --out batch.zkv
 zkv admin batch anchor batch.zkv &lt;arweave-id&gt;</pre>
@@ -390,7 +401,7 @@ zkv admin batch anchor batch.zkv &lt;arweave-id&gt;</pre>
 [seq]&lt;sig&gt;</pre><p class="op-auth">Owner-only, with <code>offchain on</code>.</p></div>
 
         <div class="op"><div class="op-head"><span class="op-name">VOID</span><span class="tag mgmt">Management</span></div><p>Cancel a batch, named by the transaction and output that anchored it. Works after FINALIZE.</p><pre class="wire">ZKV0 VOID &lt;txid&gt; &lt;output_index&gt;
-&lt;sig&gt;</pre><p class="op-auth">Whoever was an owner at the BATCH.</p></div>
+&lt;sig&gt;</pre><p class="op-auth">Any current owner.</p></div>
       </div>
     </div>
   </section>

@@ -16,7 +16,10 @@ use std::{
     io::{Read, Write},
     net::TcpListener,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -27,24 +30,44 @@ const CONFIRM_BLOCKS: u32 = 5;
 const DB: &str = "db";
 const READER: &str = "reader";
 
-/// An Arweave gateway that serves the files it was given.
+/// An Arweave gateway that serves the files it was given, and says that each was
+/// mined in block 1 of an Arweave whose tip is `tip`.
 #[derive(Clone, Default)]
-struct Gateway(Arc<Mutex<HashMap<String, Vec<u8>>>>);
+struct Gateway {
+    files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    tip: Arc<AtomicU64>,
+}
 
 impl Gateway {
     /// Serve on a thread of its own: the test blocks on `zkv` subprocesses.
     fn start(&self) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the gateway");
         let url = format!("http://{}", listener.local_addr().expect("gateway address"));
-        let files = Arc::clone(&self.0);
+        let Gateway { files, tip } = self.clone();
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 let mut buf = [0; 4096];
                 let n = stream.read(&mut buf).unwrap_or(0);
-                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let mut request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                // A query's JSON body can arrive after its headers.
+                while request.starts_with("POST") && !request.ends_with('}') {
+                    match stream.read(&mut buf) {
+                        Ok(n) if n > 0 => request.push_str(&String::from_utf8_lossy(&buf[..n])),
+                        _ => break,
+                    }
+                }
                 let path = request.split(' ').nth(1).unwrap_or("");
                 let id = path.strip_prefix("/raw/").unwrap_or("");
-                let file = files.lock().unwrap().get(id).cloned();
+                let file = if path == "/graphql" {
+                    let tip = tip.load(Ordering::Relaxed);
+                    let blocks = format!(r#"{{"edges":[{{"node":{{"height":{tip}}}}}]}}"#);
+                    let answer = format!(
+                        r#"{{"data":{{"transaction":{{"block":{{"height":1}}}},"blocks":{blocks}}}}}"#
+                    );
+                    Some(answer.into_bytes())
+                } else {
+                    files.lock().unwrap().get(id).cloned()
+                };
                 let (status, body) = match file {
                     Some(body) => ("200 OK", body),
                     None => ("404 Not Found", Vec::new()),
@@ -62,11 +85,11 @@ impl Gateway {
 
     fn upload(&self, id: &str, file: &Path) {
         let bytes = std::fs::read(file).expect("read the batch file");
-        self.0.lock().unwrap().insert(id.to_owned(), bytes);
+        self.files.lock().unwrap().insert(id.to_owned(), bytes);
     }
 
     fn lose(&self, id: &str) {
-        self.0.lock().unwrap().remove(id);
+        self.files.lock().unwrap().remove(id);
     }
 }
 
@@ -142,6 +165,14 @@ async fn regtest_batch_lifecycle() {
         early.stderr
     );
     gateway.upload(&first_id, &first);
+    gateway.tip.store(9, Ordering::Relaxed);
+    let fresh = anchor(&first, &first_id);
+    assert!(
+        !fresh.status_ok && fresh.stderr.contains("9 of 10 confirmations"),
+        "a file Arweave could still drop must not be anchored:\n{}",
+        fresh.stderr
+    );
+    gateway.tip.store(10, Ordering::Relaxed);
     let closed = anchor(&first, &first_id);
     assert!(
         !closed.status_ok && closed.stderr.contains("offchain on"),
@@ -216,6 +247,14 @@ async fn regtest_batch_lifecycle() {
     mine(zebrad).await;
     wait_for_value(&zkv, DB, "lost", Some("1")).await;
     zkv.set(DB, "later", "1").expect("a write after the batch");
+    // A second owner, added only after the batch. It has no funds of its own.
+    let (co_owner, _) = zkv.create_db("co").expect("create the second owner");
+    let co_key = zkv.inspect_json(&co_owner).expect("inspect")["signing_key"]
+        .as_str()
+        .expect("signing_key")
+        .to_owned();
+    zkv.ok_online(Some(DB), &["roles", "owner", "add", &co_key])
+        .expect("add the second owner");
     mine(zebrad).await;
     wait_for_value(&zkv, DB, "later", Some("1")).await;
 
@@ -237,6 +276,28 @@ async fn regtest_batch_lifecycle() {
             .unwrap()
             .to_owned()
     };
+    // This reader has replayed nothing since the batch, and still has to know
+    // that the second owner is one: only the fee stops them.
+    let void_as_co = [
+        "admin",
+        "batch",
+        "void",
+        &second_txid,
+        &output_index,
+        "--yes",
+        "--as",
+        "co",
+    ];
+    let broke = zkv
+        .run_online(Some(DB), &void_as_co)
+        .expect("spawn a void by the second owner");
+    assert!(
+        !broke.status_ok
+            && broke.stderr.contains("insufficient balance")
+            && !broke.stderr.contains("not an owner"),
+        "a later owner may void a batch, if they can pay:\n{}",
+        broke.stderr
+    );
     zkv.ok_online(
         Some(DB),
         &[

@@ -104,8 +104,8 @@ pub enum Op {
     /// on`. Wire `key` is the file's SHA-256; see [`BatchAnchor`] for `value`.
     Batch,
     /// Cancel one `BATCH`, for every reader, as if it had never been anchored.
-    /// Wire `key` is the anchor's txid and `value` its output index. Judged by
-    /// the owners as of the anchor; see [`BatchVoid`].
+    /// Wire `key` is the anchor's txid and `value` its output index. Signed by
+    /// an owner, like any other management op; see [`collect_voids`].
     Void,
 }
 

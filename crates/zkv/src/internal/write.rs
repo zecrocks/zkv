@@ -26,7 +26,7 @@ use crate::{
             DataWrite, DropReason, InitState, Op, PendingOp, ReplayResult, Setting, VersionState,
             CONFIG_OFF,
         },
-        state::{load_state_for, INIT_CONFIRMATIONS},
+        state::{load_state_for, registry_at_tip, INIT_CONFIRMATIONS},
     },
     ui::format_zec,
 };
@@ -716,7 +716,14 @@ pub fn prepare_management(
 
     let mut prep = prepare_common(db_name, signer)?;
     let signer_hex = pubkey_bech32(&crate::internal::protocol::pubkey_of(&prep.sk));
-    if !result.auth.is_owner(&signer_hex) {
+    // A halted replay has not seen the role changes after the missing batch, but
+    // readers judge a VOID by the owners where it lands.
+    let is_owner = if op == Op::Void {
+        registry_at_tip(db_name, INIT_CONFIRMATIONS)?.is_owner(&signer_hex)
+    } else {
+        result.auth.is_owner(&signer_hex)
+    };
+    if !is_owner {
         anyhow::bail!(WriteError::OwnerOnly {
             op: op.as_str().to_owned(),
         });

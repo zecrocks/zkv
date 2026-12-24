@@ -261,17 +261,43 @@ gateways during a sync (through `--connection socks5://` if you use it) and
 checked against the hash, so a gateway can withhold a file but not alter one.
 `ZKV_ARWEAVE_GATEWAYS` replaces the built-in list with your own, comma-separated.
 
-- **Turning this on makes the database depend on Arweave.** A reader that cannot
-  get a file does not guess: it shows the database as it was just before that
-  batch, with a warning, and refuses to write. `batch anchor` will not broadcast
-  until a gateway serves the file back.
-- **`VOID` is the way out.** If a file is lost, an owner cancels its batch with
-  `zkv admin batch void <txid> <output_index>`, and everyone carries on as if the
-  batch had been empty. Only someone who was an owner when the batch was anchored
-  can do that, it works even after `FINALIZE`, and it cannot be undone.
-- A batch holds `SET` and `DEL` only, up to 1 MiB. It may include writes other
-  people signed; those need a grant or open writes as usual, but owe no minimum
-  payment, because an owner chose to include them.
+What every reader enforces, so what you can count on in any database:
+
+- **Off by default.** A `BATCH` counts only if `offchain` is on where it lands.
+  Turning it `off` again stops later batches; the ones already posted stay part of
+  the database, so readers still need their files, and `VOID` still works on them.
+- **Only `SET`, `SETL` and `DEL` go in a file**, up to 1 MiB of them. `INIT`, roles,
+  `CONFIG`, `BATCH`, `VOID`, `VERSION` and `FINALIZE` have to be memos of their own;
+  a file holding one is invalid, and none of it counts. Who owns the database, and
+  its settings, are therefore always readable from the chain alone.
+- **Each write in a file is judged on its own**, by its own signature and sequence.
+  A file may include writes other people signed; those need a grant or open writes
+  as usual, but owe no minimum payment, because an owner chose to include them.
+- **Files live on Arweave.** A `BATCH` without an `ar://` address is ignored. It may
+  list other places too, but zkv reads only from Arweave. What identifies a file is
+  its hash: one that matches is the right file wherever it came from.
+- **A missing file stops the reader.** It does not guess or skip: it shows the
+  database as it was just before that batch, with a warning, and refuses to write
+  until it gets the file or an owner cancels the batch. A file that is there but
+  does not match what its `BATCH` memo says is different: the batch counts as empty.
+- **Any current owner can cancel a batch, at any time.** `zkv admin batch void
+  <txid> <output_index>` makes every reader treat the batch as if it had been empty,
+  for good. "Current" means an owner where the `VOID` lands: one added after the
+  batch can, one who was removed cannot, not even for batches they posted. There is
+  no deadline, and it works after `FINALIZE`. So a batch is as permanent as the
+  owners want it to be, as any other key is; to pin a value beyond that, write it
+  in a memo of its own and finalize the database.
+
+What only the zkv client does, before it posts a batch. Other software may not, so
+these are not promises about batches you read:
+
+- `batch anchor` refuses until a gateway serves the file back, the file matches its
+  hash, and Arweave has confirmed it (10 blocks, about 20 minutes). A gateway shows
+  an upload well before that, and an upload can still fail. This is what makes a
+  missing file unlikely in the first place; `VOID` is for when it happens anyway.
+- It also signs with a current owner's key, or refuses, instead of paying for a memo
+  readers would ignore.
+
 - Shallow reads do not download batches; they warn when they pass one.
 
 **Read.** Filter memos to the UFVK and the database's pool, drop bad signatures,

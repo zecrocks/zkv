@@ -64,6 +64,7 @@ Needs `zkv admin config offchain on` first.
   1. zkv admin batch build writes.jsonl --out batch.zkv
   2. Upload batch.zkv to Arweave as it is, and note its id.
   3. zkv admin batch anchor batch.zkv <id>
+     This refuses until Arweave has confirmed the file, about 20 minutes later.
 
 writes.jsonl holds one write per line, replayed in that order:
 
@@ -72,7 +73,7 @@ writes.jsonl holds one write per line, replayed in that order:
   {\"signed\": \"ZKV0 SET ...\"}         a memo someone else signed
 
 If a file is ever lost, readers stop just before its batch. `zkv admin batch
-void` cancels the batch so they can carry on without it.";
+void` cancels the batch so they can carry on without it. Any current owner can.";
 
 #[derive(Debug, Args)]
 struct BatchArgs {

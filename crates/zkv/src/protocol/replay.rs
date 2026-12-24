@@ -692,9 +692,8 @@ pub fn decide(
     // including a second FINALIZE. This one-way latch is checked before any
     // per-op logic so the rule is uniform across every opcode.
     //
-    // VOID is exempt. It acts at the anchor it names, which came before any
-    // FINALIZE that a reader halted there has yet to see. Its verdict here is
-    // only for display: the anchor looks it up ([`BatchVoid`]).
+    // VOID is exempt: a sealed database still has to be readable after one of its
+    // batch files is lost. It acts at the anchor it names ([`collect_voids`]).
     if finalized && op != Op::Void {
         return RowOutcome::Dropped(DropReason::Finalized);
     }
@@ -822,7 +821,7 @@ impl<'a> Folder<'a> {
             _ => None,
         };
         let verdict = anchor.as_ref().map(|anchor| {
-            let mut voids = self.batches.voids_of(row.at, &acc.auth);
+            let mut voids = self.batches.voids_of(row.at);
             if voids.any(|v| v.confirmed) {
                 BatchVerdict::Voided
             } else {

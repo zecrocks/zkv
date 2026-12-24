@@ -1648,9 +1648,11 @@ impl Database {
     /// replay `file`, stored on Arweave as `arweave_id`. Owner-only, and the
     /// database has to have `CONFIG offchain on`. Returns the txid.
     ///
-    /// Refuses until the file can be downloaded, because readers stop at a batch
-    /// whose file they cannot get, and that would make the database unreadable
-    /// past this point for everyone.
+    /// Refuses until the file can be downloaded and Arweave has confirmed it
+    /// (about 20 minutes after the upload is mined), because readers stop at a
+    /// batch whose file they cannot get, and that would make the database
+    /// unreadable past this point for everyone. Only this method checks that;
+    /// readers replay whatever anchor an owner put on chain.
     pub async fn anchor_batch(&self, file: &[u8], arweave_id: &str) -> Result<String> {
         let anchor = BatchAnchor::for_file(file, arweave_id).map_err(ZkvError::Other)?;
         self.require_signer()?;
@@ -1661,6 +1663,12 @@ impl Database {
             ZkvError::Other(e.context(
                 "the file cannot be read back from Arweave yet, so the batch was not anchored; \
                  a new upload can take a few minutes to appear",
+            ))
+        })?;
+        fetcher.check_permanent(arweave_id).await.map_err(|e| {
+            ZkvError::Other(e.context(
+                "Arweave has not confirmed the file yet, so the batch was not anchored; that \
+                 takes about 20 minutes, or longer if the uploader bundles files",
             ))
         })?;
         BlobStore::open(&self.name)
@@ -1682,8 +1690,8 @@ impl Database {
     /// `BATCH` memo: readers replay the database as if the batch had been empty.
     /// This is how an owner recovers when a batch's file is gone, and unlike
     /// every other write it works while the database is halted at that batch,
-    /// and after `FINALIZE`. It needs an owner as of the anchor. It cannot be
-    /// undone. Returns the txid.
+    /// and after `FINALIZE`. Any current owner can do it. It cannot be undone.
+    /// Returns the txid.
     pub async fn void_batch(&self, txid: &str, output_index: u32) -> Result<String> {
         self.do_manage(false, Op::Void, txid, Some(output_index.to_string()))
             .await

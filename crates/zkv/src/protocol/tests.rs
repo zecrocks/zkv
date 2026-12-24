@@ -5652,9 +5652,13 @@ impl Chain {
     }
 
     fn voids(&self) -> Vec<BatchVoid> {
-        self.heights()
-            .filter_map(|(at, memo)| BatchVoid::from_memo(memo, self.addr, at, true, true))
-            .collect()
+        let memos = self.heights().map(|(at, text)| MinedMemo {
+            text,
+            at,
+            confirmed: true,
+            settled: true,
+        });
+        collect_voids(memos, None, self.addr, &keypair().1).0
     }
 
     fn heights(&self) -> impl Iterator<Item = (MemoPosition, &String)> {
@@ -5875,6 +5879,20 @@ fn batch_needs_the_setting_and_an_owner() {
 }
 
 #[test]
+fn turning_batches_off_keeps_the_ones_already_anchored() {
+    let (sk, _) = keypair();
+    let mut c = Chain::new();
+    let file = encode_batch_file(&[c.set(&sk, "a", "1", 0)]).unwrap();
+    let (at, sha) = c.anchor(&sk, &file, 0);
+    c.write(Op::Config, "offchain", Some("off"), 1);
+    assert_eq!(c.replay().halted.unwrap().at.height, Some(at));
+    c.files.0.insert(sha, file);
+    assert_eq!(values(&c.replay()), [("a", "1")]);
+    c.void(&sk, at);
+    assert!(values(&c.replay()).is_empty());
+}
+
+#[test]
 fn a_file_that_is_not_what_its_anchor_says_is_dropped_whole() {
     let (sk, _) = keypair();
     let mut c = Chain::new();
@@ -5898,7 +5916,7 @@ fn void_cancels_a_batch_whether_or_not_its_file_is_held() {
     let file = encode_batch_file(&[c.set(&sk, "a", "1", 0)]).unwrap();
     let (at, sha) = c.anchor(&sk, &file, 0);
     c.write(Op::Finalize, "", None, 0);
-    // After FINALIZE on purpose: a reader halted at the anchor can't see it.
+    // After FINALIZE on purpose: a sealed database can still lose a file.
     let void = c.void(&sk, at);
     // Broadcasting the anchor again does not bring the batch back.
     let again = c.memos[at as usize - 1].clone();
@@ -5935,30 +5953,59 @@ fn a_voided_anchor_cannot_be_rebroadcast_without_finalize_either() {
     assert_eq!(c.replay().halted.unwrap().at.height, Some(fresh));
 }
 
+/// Ownership is judged where the VOID stands, and comes out the same for a
+/// reader that lacks the file and so has replayed nothing after the anchor.
 #[test]
-fn void_is_judged_by_who_owned_the_database_at_the_anchor() {
-    let (sk, _) = keypair();
+fn void_needs_an_owner_at_the_point_where_it_stands() {
+    let (sk, pk) = keypair();
     let (o_sk, o_pk) = keypair_from(0x33);
+    let (w_sk, w_pk) = keypair_from(0x44);
     let mut c = Chain::new();
-    let early = {
-        // A VOID from before the anchor names a transaction that isn't there yet.
-        let next = c.memos.len() as u32 + 2;
-        c.void(&sk, next)
-    };
+    // A VOID from before the anchor names a transaction that isn't there yet.
+    let next = c.memos.len() as u32 + 2;
+    c.void(&sk, next);
     let file = encode_batch_file(&[c.set(&sk, "a", "1", 0)]).unwrap();
     let (at, sha) = c.anchor(&sk, &file, 0);
-    assert_eq!(at, early + 1);
-    c.files.0.insert(sha, file);
-    // An owner added later was not one at the anchor, which a halted reader
-    // could not have learned.
-    c.write(Op::OwnerAdd, &pk_hex(&o_pk), None, 0);
+    assert_eq!(at, next);
+
+    let voided = |c: &mut Chain| {
+        c.files.0.clear();
+        let without = c.replay();
+        c.files.0.insert(sha.clone(), file.clone());
+        let with = c.replay();
+        assert!(with.halted.is_none());
+        assert_eq!(values(&with).is_empty(), without.halted.is_none());
+        without.halted.is_none()
+    };
+
+    // Nobody but an owner, whatever else they may do.
+    c.write(Op::WriterAdd, &pk_hex(&w_pk), Some("CREATE,DESTROY"), 0);
+    c.void(&w_sk, at);
     c.void(&o_sk, at);
-    assert_eq!(values(&c.replay()), [("a", "1")]);
-    // The root was, even once it is removed.
-    let removal = op_memo(&o_sk, c.addr, Op::OwnerDel, &pk_hex(&keypair().1), None);
-    c.mine(removal);
+    assert!(!voided(&mut c), "not owners");
+
+    // An owner who anchored the batch and was then removed.
+    c.write(Op::OwnerAdd, &pk_hex(&o_pk), None, 0);
+    c.mine(op_memo(&o_sk, c.addr, Op::OwnerDel, &pk_hex(&pk), None));
     c.void(&sk, at);
-    assert!(values(&c.replay()).is_empty());
+    assert!(!voided(&mut c), "a removed owner");
+    // A removal that does not count (from a stranger) removes nobody.
+    c.mine(op_memo(&w_sk, c.addr, Op::OwnerDel, &pk_hex(&o_pk), None));
+    let landed = c.void(&o_sk, at);
+    assert!(voided(&mut c), "an owner added after the anchor");
+    assert_eq!(c.outcome_at(landed), RowOutcome::Applied);
+
+    // It stays cancelled when that owner is later removed in turn.
+    c.mine(op_memo_v(
+        &o_sk,
+        c.addr,
+        Op::OwnerAdd,
+        &pk_hex(&pk),
+        None,
+        1,
+    ));
+    c.write(Op::OwnerDel, &pk_hex(&o_pk), None, 1);
+    assert!(voided(&mut c));
 }
 
 #[test]
