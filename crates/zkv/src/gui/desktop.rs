@@ -54,7 +54,7 @@ impl From<ZkvError> for CmdError {
             ClientUpgradeRequired { .. } => "client_upgrade_required",
             UnsupportedConfig { .. } => "unsupported_config",
             BatchUnavailable(_) => "batch_unavailable",
-            Other(_) => "error",
+            Other(e) => crate::gui::engine::other_error_code(e),
         };
         let (available, required, pending) = match &e {
             InsufficientFunds {
@@ -257,6 +257,11 @@ mod ipc {
         mempool: Option<bool>,
     ) -> Result<SyncResp, CmdError> {
         Ok(engine.sync(name, mempool.unwrap_or(false)).await?)
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn rebuild(engine: E<'_>, name: String) -> Result<OkResp, CmdError> {
+        Ok(engine.rebuild(name).await?)
     }
 
     #[tauri::command(rename_all = "snake_case")]
@@ -498,6 +503,7 @@ pub fn run(runtime: tokio::runtime::Runtime, conn: ConnectionArgs) -> anyhow::Re
             ipc::roles,
             ipc::funding,
             ipc::sync,
+            ipc::rebuild,
             ipc::init,
             ipc::faucet_funds,
             ipc::faucet_init,

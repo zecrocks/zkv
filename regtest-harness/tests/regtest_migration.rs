@@ -30,13 +30,18 @@
 //! unless the chain binaries and `ZKV_OLD_BIN` are all present, so it
 //! compiles and links everywhere.
 
-use zkv_regtest_harness::{resolve_bin, zkv_bin, Lightwalletd, Zebrad, Zkv};
+use std::time::Duration;
+
+use zkv_regtest_harness::{resolve_bin, zkv_bin, GuiServer, Lightwalletd, Zebrad, Zkv};
 
 /// Enough chain for `zkv init` to pin a birthday near the tip.
 const INITIAL_BLOCKS: u32 = 25;
 
 /// The database the old binary creates and the new one adopts.
 const DB: &str = "upgraded";
+
+/// The same, upgraded through the GUI.
+const GUI_DB: &str = "upgraded-gui";
 
 #[tokio::test]
 async fn a_pre_engine_database_is_adopted_in_place() {
@@ -80,6 +85,10 @@ async fn a_pre_engine_database_is_adopted_in_place() {
         !keys_toml_before.contains("ufvk"),
         "a pre-engine keys.toml carries no viewing-key pin:\n{keys_toml_before}",
     );
+
+    // A second one, to be recovered through the GUI rather than the CLI.
+    old.create_db(GUI_DB).expect("zkv init a second database");
+    let gui_address_before = old.address(GUI_DB).expect("address");
 
     // Swap in the build under test, over the very same directory.
     let new = old.with_other_bin(zkv_bin()).expect("new binary");
@@ -155,7 +164,9 @@ async fn a_pre_engine_database_is_adopted_in_place() {
         "a pre-engine wallet cache is refused, not misread",
     );
     assert!(
-        refused.stderr.contains("zkv sync --rebuild"),
+        refused
+            .stderr
+            .contains(&format!("zkv sync --rebuild --db {DB}")),
         "the refusal names the remedy:\n{}",
         refused.stderr,
     );
@@ -205,6 +216,25 @@ async fn a_pre_engine_database_is_adopted_in_place() {
     // The new binary reads across the move without noticing it.
     assert_eq!(new.address(DB).expect("address"), address_before);
     assert_eq!(new.keys(DB, "*", 0).expect("keys"), keys_before);
+
+    // Someone with only the desktop app has no `zkv` to run, so the GUI has to
+    // recognise the same refusal and offer the same way out.
+    let gui = GuiServer::start(&new, Duration::from_secs(60))
+        .await
+        .expect("start the GUI");
+    let detail = format!("/api/databases/{GUI_DB}");
+    let (status, body) = gui.get(&detail).await.expect("detail");
+    assert_eq!(status, 500, "the old cache is refused: {body:#?}");
+    assert_eq!(body["code"], "rebuild_required", "{body:#?}");
+    let (status, body) = gui
+        .post(&format!("{detail}/rebuild"), serde_json::json!({}))
+        .await
+        .expect("rebuild");
+    assert_eq!(status, 200, "{body:#?}");
+    let (status, body) = gui.get(&detail).await.expect("detail after the rebuild");
+    assert_eq!(status, 200, "{body:#?}");
+    assert_eq!(body["address"], gui_address_before.as_str());
+    drop(gui);
 
     // And the downgrade window has closed. The old binary does not fail
     // confusingly-but-harmlessly here: it finds no wallet database at the

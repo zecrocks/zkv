@@ -147,6 +147,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/databases/:name/roles", get(handle_roles))
         .route("/databases/:name/funding", get(handle_funding))
         .route("/databases/:name/sync", post(handle_sync))
+        .route("/databases/:name/rebuild", post(handle_rebuild))
         .route("/databases/:name/pause", post(handle_pause))
         .route("/databases/:name/init", post(handle_init))
         .route("/databases/:name/faucet", post(handle_faucet_funds))
@@ -458,6 +459,13 @@ async fn handle_sync(
     Json(body): Json<SyncReq>,
 ) -> Result<Json<SyncResp>, ApiError> {
     Ok(Json(state.engine.sync(name, body.mempool).await?))
+}
+
+async fn handle_rebuild(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> Result<Json<OkResp>, ApiError> {
+    Ok(Json(state.engine.rebuild(name).await?))
 }
 
 async fn handle_pause(
@@ -905,7 +913,10 @@ impl From<ZkvError> for ApiError {
                 (StatusCode::UPGRADE_REQUIRED, "unsupported_config")
             }
             ZkvError::BatchUnavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "batch_unavailable"),
-            ZkvError::Other(_) => (StatusCode::INTERNAL_SERVER_ERROR, "error"),
+            ZkvError::Other(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                engine::other_error_code(e),
+            ),
         };
         let (available, required, pending) = match &e {
             ZkvError::InsufficientFunds {

@@ -28,6 +28,8 @@ function App() {
   const [databases, setDatabases] = React.useState([]);
   const [detail, setDetail] = React.useState(null);
   const [detailError, setDetailError] = React.useState(null);
+  const [rebuildRequired, setRebuildRequired] = React.useState(false);
+  const [rebuilding, setRebuilding] = React.useState(false);
   const [switching, setSwitching] = React.useState(false);
   const [switchSlow, setSwitchSlow] = React.useState(false);
   const [status, setStatus] = React.useState(null);
@@ -111,8 +113,12 @@ function App() {
         return d;
       } catch (e) {
         if (seq !== loadSeqRef.current) return null;
+        const needsRebuild = e.code === "rebuild_required";
         setDetail(null);
-        setDetailError(e.message || "Couldn't open " + name + ".");
+        setRebuildRequired(needsRebuild);
+        setDetailError(
+          needsRebuild ? "Its local cache was written by an older zkv, which this version can't read. Rebuilding it keeps your keys and data, and scans the chain again from the start of the database, which can take a while. Older zkv versions can't open it afterwards." : e.message || "Couldn't open " + name + "."
+        );
         return null;
       }
     },
@@ -121,6 +127,19 @@ function App() {
   const retryDetail = React.useCallback(() => {
     if (activeName) loadDetail(activeName);
   }, [activeName, loadDetail]);
+  const doRebuild = React.useCallback(async () => {
+    if (!activeName) return;
+    setRebuilding(true);
+    try {
+      await api.rebuild(activeName);
+      flash("Rebuilt the cache of " + activeName + "; scanning the chain now");
+      if (openNameRef.current === activeName) await loadDetail(activeName);
+    } catch (e) {
+      flash("Rebuild failed: " + e.message, "error");
+    } finally {
+      setRebuilding(false);
+    }
+  }, [activeName, loadDetail, flash]);
   const loadHistory = React.useCallback(
     async (name, filter2, offset, locate) => {
       setHistoryLoading(true);
@@ -875,6 +894,8 @@ function App() {
       loading: detail === null && !detailFailed || switchSlow,
       error: detailFailed ? detailError : null,
       onRetry: retryDetail,
+      onRebuild: detailFailed && rebuildRequired ? doRebuild : null,
+      rebuilding,
       syncError: detailMatches ? detail && detail.sync_error : null,
       chainTip: tipKnown ? status.chain_tip : 0,
       firstSyncPending,

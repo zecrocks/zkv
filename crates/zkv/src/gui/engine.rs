@@ -1120,6 +1120,27 @@ impl Engine {
         Ok(SyncResp { synced })
     }
 
+    /// Replace a wallet cache this build cannot open with a fresh one, keeping
+    /// the keys. Returns once it is in place; the background loop then scans it
+    /// from the database's birthday like any new database. The CLI spelling is
+    /// `zkv sync --rebuild`.
+    pub async fn rebuild(&self, name: String) -> Result<OkResp, ZkvError> {
+        let lock = self.db_lock(&name);
+        let _guard = lock.lock().await;
+        let conn = self.conn.clone();
+        let db = name.clone();
+        run_blocking(move |h| {
+            WalletConfig::read(&db).map_err(|e| classify_unknown(e, &db))?;
+            h.block_on(crate::internal::recover::rebuild(&db, &conn))
+                .map_err(ZkvError::Other)
+        })
+        .await?;
+        self.sync_errors.lock().unwrap().remove(&name);
+        self.sync_fail_counts.lock().unwrap().remove(&name);
+        self.summary_cache.lock().unwrap().remove(&name);
+        Ok(OkResp { ok: true })
+    }
+
     /// Broadcast the database's INIT transaction. When `require_sync` is set
     /// (re-broadcast on an existing db), first require a full sync to tip so
     /// we don't double-INIT a db whose valid INIT is still unscanned.
@@ -1897,6 +1918,17 @@ impl Engine {
     }
 }
 
+/// The wire code of a [`ZkvError::Other`], for both GUI transports.
+/// `rebuild_required` means the wallet cache is one this build cannot open,
+/// which [`Engine::rebuild`] fixes.
+pub(crate) fn other_error_code(e: &anyhow::Error) -> &'static str {
+    if data::is_unknown_wallet_schema(e) {
+        "rebuild_required"
+    } else {
+        "error"
+    }
+}
+
 // ===================================================================
 // Helpers
 // ===================================================================
@@ -2604,6 +2636,23 @@ mod tests {
         );
         // Unknown errors pass through verbatim rather than vanishing.
         assert_eq!(friendly_sync_error("something weird"), "something weird");
+    }
+
+    #[test]
+    fn a_cache_this_build_cannot_open_has_its_own_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.sqlite");
+        drop(data::open_wallet_db(&path, Network::Test).unwrap());
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO schemer_migrations (id) VALUES (?1)",
+                [uuid::Uuid::new_v4().as_bytes().to_vec()],
+            )
+            .unwrap();
+        let refused = data::open_wallet_db(&path, Network::Test).err().unwrap();
+        assert_eq!(other_error_code(&refused), "rebuild_required");
+        assert_eq!(other_error_code(&anyhow::anyhow!("disk on fire")), "error");
     }
 
     #[test]

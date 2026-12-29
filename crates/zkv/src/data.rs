@@ -586,7 +586,8 @@ pub fn open_wallet_db<P: Parameters + 'static>(
 ) -> anyhow::Result<WalletDb<rusqlite::Connection, P, SystemClock, UnwrapErr<SysRng>>> {
     let path = path.as_ref();
     let mut db_data = open_wallet_conn(path, params)?;
-    init_wallet_db(&mut db_data, None).map_err(|e| with_rebuild_hint(e.into()))?;
+    init_wallet_db(&mut db_data, None)
+        .map_err(|e| with_rebuild_hint(e.into(), owning_db(path).as_deref()))?;
     Ok(db_data)
 }
 
@@ -609,20 +610,37 @@ pub(crate) fn is_unknown_wallet_schema(err: &anyhow::Error) -> bool {
     })
 }
 
+/// The database whose directory holds `path`, or `None` for a path that is not
+/// inside one (a shard of the shared scan, or a file outside the data dir).
+fn owning_db(path: &Path) -> Option<String> {
+    owning_db_in(&zkv_data().ok()?, path)
+}
+
+fn owning_db_in(data_dir: &Path, path: &Path) -> Option<String> {
+    let first = path.strip_prefix(data_dir).ok()?.components().next()?;
+    let name = first.as_os_str().to_str()?;
+    validate_db_name(name).ok()?;
+    Some(name.to_owned())
+}
+
 /// Name the remedy on an [`is_unknown_wallet_schema`] refusal; any other error
 /// passes through unchanged.
+///
+/// The command names `db`, because without `--db` it would rebuild whichever
+/// database is current, which need not be the one that failed.
 ///
 /// There is no repair: the wallet database is a cache of what `keys.toml` and
 /// the chain hold, so the remedy is to rebuild it, which `zkv sync --rebuild`
 /// does without opening the old file first.
-pub(crate) fn with_rebuild_hint(err: anyhow::Error) -> anyhow::Error {
+pub(crate) fn with_rebuild_hint(err: anyhow::Error, db: Option<&str>) -> anyhow::Error {
     if is_unknown_wallet_schema(&err) {
-        err.context(
+        let db = db.unwrap_or("<name>");
+        err.context(format!(
             "this database's wallet cache was written by a zkv build on a different wallet \
              library (zkv v0.1.0 is one), and this build cannot open it. The keys are intact: \
-             run `zkv sync --rebuild` to rebuild the cache from keys.toml and rescan from the \
-             birthday",
-        )
+             run `zkv sync --rebuild --db {db}` to rebuild the cache from keys.toml and rescan \
+             from the birthday",
+        ))
     } else {
         err
     }
@@ -1018,9 +1036,30 @@ mod wallet_schema_tests {
         assert!(open_wallet_db_unmigrated(&path, Network::Test).is_ok());
     }
 
+    /// The remedy names the database that failed, wherever its wallet files
+    /// sit, and never guesses one for a path that belongs to none.
+    #[test]
+    fn the_failing_database_is_read_from_its_path() {
+        let root = Path::new("/data");
+        let owner = |p: &str| owning_db_in(root, &root.join(p));
+        assert_eq!(owner("prices/data.sqlite").as_deref(), Some("prices"));
+        assert_eq!(
+            owner("prices/zec/lrz/data.sqlite").as_deref(),
+            Some("prices")
+        );
+        assert_eq!(
+            owner(".fleet/mainnet/shards/shard-0000/lrz/data.sqlite"),
+            None
+        );
+        assert_eq!(
+            owning_db_in(root, Path::new("/elsewhere/data.sqlite")),
+            None
+        );
+    }
+
     #[test]
     fn other_errors_pass_through_without_the_hint() {
-        let err = with_rebuild_hint(anyhow::anyhow!("disk on fire"));
+        let err = with_rebuild_hint(anyhow::anyhow!("disk on fire"), Some("prices"));
         assert!(!is_unknown_wallet_schema(&err));
         assert_eq!(format!("{err:#}"), "disk on fire");
     }

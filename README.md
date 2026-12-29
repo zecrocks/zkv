@@ -50,9 +50,10 @@ mainnet and testnet, because since NU8 no new funds can enter that pool and the
 database could never pay for a write. Existing Sapling databases still open,
 restore and write with the Sapling funds they hold.
 
-Upgrading from v0.1.0: run `zkv sync --rebuild` once per database. The older
-wallet cache does not open in this version; nothing is lost, it is rebuilt from
-the chain.
+Upgrading from v0.1.0: the older wallet cache does not open in this version;
+nothing is lost, it is rebuilt from the chain. In the desktop app, open each
+database and press "Rebuild local cache". On the command line, run
+`zkv sync --rebuild --db <name>` once per database.
 
 The crate is published as `zcash_zkv` (the bare `zkv` name on crates.io belongs
 to an unrelated project); the library target and the CLI binary are both `zkv`.

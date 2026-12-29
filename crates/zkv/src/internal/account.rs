@@ -31,7 +31,7 @@ use crate::{
 /// when the local wallet data was reset/wiped without the key being re-imported
 /// (or a watch import that never completed). The wallet self-heals on the next
 /// sync when `keys.toml` still holds the seed or the `zkv_address` (see
-/// [`crate::internal::recover::rebootstrap`]).
+/// [`crate::internal::recover::rebuild`]).
 pub fn no_account_error(db_name: &str) -> anyhow::Error {
     anyhow!(
         "the {db_name:?} database has no wallet key imported yet — its local wallet data was \

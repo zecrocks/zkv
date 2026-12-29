@@ -120,7 +120,9 @@ impl Engine {
                             "starting the wallet engine for database '{}'",
                             self.db_name,
                         )),
-                    )))
+                        // The shared scan's name is a label, not a database.
+                        matches!(self.kind, EngineKind::Own).then_some(self.db_name.as_str()),
+                    )));
                 }
             }
         }

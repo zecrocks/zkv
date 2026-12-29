@@ -537,6 +537,8 @@ const KeyList = ({
   loading,
   error,
   onRetry,
+  onRebuild,
+  rebuilding,
   syncError,
   history,
   historyLoading,
@@ -783,9 +785,16 @@ const KeyList = ({
                           <strong style={{ color: "var(--fg-1)" }}>Couldn't load this database.</strong>
                           <div style={{ marginTop: 6, color: "var(--fg-3)", fontSize: 13, maxWidth: 360 }}>{error}</div>
                           <div style={{ marginTop: 14 }}>
-                            <button className="btn primary sm" onClick={() => onRetry && onRetry()}>
-                              <Icon name="refresh-cw" className="icon" /> Retry
-                            </button>
+                            {onRebuild ? (
+                              <button className="btn primary sm" disabled={rebuilding} onClick={() => onRebuild()}>
+                                {rebuilding ? <div className="spinner" /> : <Icon name="refresh-cw" className="icon" />}{" "}
+                                {rebuilding ? "Rebuilding…" : "Rebuild local cache"}
+                              </button>
+                            ) : (
+                              <button className="btn primary sm" onClick={() => onRetry && onRetry()}>
+                                <Icon name="refresh-cw" className="icon" /> Retry
+                              </button>
+                            )}
                           </div>
                         </div>
                       ) : loading ? (

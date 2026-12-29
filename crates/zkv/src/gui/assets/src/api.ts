@@ -58,6 +58,7 @@
       });
     },
     sync: (name, mempool) => call("sync", { name, mempool: !!mempool }),
+    rebuild: (name) => call("rebuild", { name }),
     setPause: (name, paused) => call("set_pause", { name, paused: !!paused }),
     setSettings: (sync_workers) => call("set_settings", { sync_workers }),
     pauseAll: (paused) => call("pause_all", { paused: !!paused }),
@@ -180,6 +181,7 @@
     },
     sync: (name, mempool) =>
       req("POST", "/api/databases/" + enc(name) + "/sync", { mempool: !!mempool }),
+    rebuild: (name) => req("POST", "/api/databases/" + enc(name) + "/rebuild"),
     setPause: (name, paused) =>
       req("POST", "/api/databases/" + enc(name) + "/pause", { paused: !!paused }),
     setSettings: (sync_workers) =>

@@ -53,6 +53,10 @@ function App() {
   // panels can show an error + Retry instead of an eternal spinner. Cleared when
   // a load succeeds or a new db is opened. `null` = no error.
   const [detailError, setDetailError] = React.useState<string | null>(null);
+  // Whether that failure is a wallet cache this build can't open, which the
+  // user can fix by rebuilding it.
+  const [rebuildRequired, setRebuildRequired] = React.useState(false);
+  const [rebuilding, setRebuilding] = React.useState(false);
   // True from the moment you click a *different* db until its detail lands. We
   // keep the previous db's panel rendered during this gap (no blank flash);
   // `switchSlow` only flips true if the load drags past a short threshold, at
@@ -182,8 +186,17 @@ function App() {
         // toast: `detail` stays null, so without this the keys/detail panels
         // (loading = detail === null) would spin forever on a load that has
         // actually failed. The panels render this message + a Retry button.
+        const needsRebuild = (e as { code?: string }).code === "rebuild_required";
         setDetail(null);
-        setDetailError((e as Error).message || "Couldn't open " + name + ".");
+        setRebuildRequired(needsRebuild);
+        setDetailError(
+          needsRebuild
+            ? "Its local cache was written by an older zkv, which this version can't read. " +
+                "Rebuilding it keeps your keys and data, and scans the chain again from the " +
+                "start of the database, which can take a while. Older zkv versions " +
+                "can't open it afterwards."
+            : (e as Error).message || "Couldn't open " + name + "."
+        );
         return null;
       }
     },
@@ -194,6 +207,21 @@ function App() {
   const retryDetail = React.useCallback(() => {
     if (activeName) loadDetail(activeName);
   }, [activeName, loadDetail]);
+
+  // Rebuild the current db's local cache (offered when it can't be opened).
+  const doRebuild = React.useCallback(async () => {
+    if (!activeName) return;
+    setRebuilding(true);
+    try {
+      await api.rebuild(activeName);
+      flash("Rebuilt the cache of " + activeName + "; scanning the chain now");
+      if (openNameRef.current === activeName) await loadDetail(activeName);
+    } catch (e) {
+      flash("Rebuild failed: " + (e as Error).message, "error");
+    } finally {
+      setRebuilding(false);
+    }
+  }, [activeName, loadDetail, flash]);
 
   const loadHistory = React.useCallback(
     async (name: string, filter: string, offset?: number, locate?: string | null) => {
@@ -1360,6 +1388,8 @@ function App() {
               loading={(detail === null && !detailFailed) || switchSlow}
               error={detailFailed ? detailError : null}
               onRetry={retryDetail}
+              onRebuild={detailFailed && rebuildRequired ? doRebuild : null}
+              rebuilding={rebuilding}
               // Background auto-sync failure for this db (non-blocking banner),
               // only when the loaded detail is for the db we're viewing.
               syncError={detailMatches ? detail && detail.sync_error : null}

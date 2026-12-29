@@ -7,7 +7,7 @@
 
 use std::fs;
 
-use anyhow::{anyhow, Context};
+use anyhow::{anyhow, bail, Context};
 
 use crate::{
     config::{Role, WalletConfig},
@@ -74,15 +74,44 @@ pub(crate) fn wipe_sidecars_in(root: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Re-create `data.sqlite` and the wallet account from `keys.toml`.
-/// Handles both admin (decrypts seed and runs `create_account`) and watch
-/// (re-imports the persisted UFVK via `import_account_ufvk`). Watch
-/// databases created before the `zkv_address` field was persisted will
-/// fail with an instruction to re-run `zkv watch <addr>`.
-pub async fn rebootstrap(db_name: &str, conn: &ConnectionArgs) -> anyhow::Result<()> {
+/// What a wallet account is re-created from.
+enum AccountKey {
+    Seed(secrecy::SecretVec<u8>),
+    Address(Box<crate::protocol::ParsedZkvAddr>),
+}
+
+/// Delete a database's wallet cache and lay down a fresh one from `keys.toml`,
+/// ready to be scanned from its birthday. Does not scan.
+///
+/// Everything that can fail for a reason outside this function (reading the
+/// key, reaching the server) happens before anything is deleted, so a failed
+/// rebuild leaves the database as it was.
+pub async fn rebuild(db_name: &str, conn: &ConnectionArgs) -> anyhow::Result<()> {
     let cfg = WalletConfig::read(db_name)?;
     let params = cfg.network;
-
+    // A member of the shared scan has no wallet files of its own to wipe, and
+    // the shard it reads is shared with other databases, so deleting it here
+    // would rescan everybody. `zkv fleet rebuild` is the operation that means
+    // this for a fleet.
+    if cfg.engine.is_fleet_member() {
+        bail!(
+            "{db_name:?} is served by the shared scan, so it has no wallet cache of its \
+             own to rebuild. Use `zkv fleet rebuild` to re-import the whole shared \
+             scan, or `zkv fleet leave {db_name}` to give this database files of its own."
+        );
+    }
+    let key = match cfg.role {
+        Role::Admin => AccountKey::Seed(cfg.decrypt_seed()?),
+        Role::Watch => {
+            let addr = cfg.zkv_address.as_deref().ok_or_else(|| {
+                anyhow!(
+                    "this watch database was created before zkv stored its address in keys.toml; \
+                     re-run `zkv watch <zkv_addr>` with the original address to rebuild it"
+                )
+            })?;
+            AccountKey::Address(Box::new(parse_zkv_addr(addr)?))
+        }
+    };
     // Rebuild against the birthday already pinned in keys.toml (verbatim, no
     // buffer). No fresh-tip bail here: the user asked for this rebuild
     // explicitly, so a momentarily stale tip must not abort it (the tip is
@@ -91,22 +120,23 @@ pub async fn rebootstrap(db_name: &str, conn: &ConnectionArgs) -> anyhow::Result
         crate::internal::sync::pinned_birthday_unchecked(conn, params, u32::from(cfg.birthday))
             .await?;
 
+    // No node may be running: this deletes the very files one holds open, and
+    // re-creates the account the node then checks its viewing-key pin against.
+    // Take the datadir lock to enforce that: on Unix an unlinked file keeps
+    // being written, so another zkv syncing through this would flush a second
+    // wallet into the directory after the wipe. Released on return, since
+    // `flock` is not reentrant across handles and the caller's next step is a
+    // node that needs it.
+    let _lock = crate::engine::lock_datadir(&crate::data::db_dir(db_name)?, db_name)?;
+    wipe_sidecars(db_name)?;
     let mut db_data = init_dbs(params, db_name)?;
-    match cfg.role {
-        Role::Admin => {
-            let seed = cfg.decrypt_seed()?;
+    match key {
+        AccountKey::Seed(seed) => {
             db_data
                 .create_account(db_name, &seed, &birthday, None)
                 .map_err(|e| anyhow!("{:?}", e))?;
         }
-        Role::Watch => {
-            let addr = cfg.zkv_address.as_deref().ok_or_else(|| {
-                anyhow!(
-                    "this watch database was created before zkv stored its address in keys.toml; \
-                     re-run `zkv watch <zkv_addr>` with the original address to rebuild it"
-                )
-            })?;
-            let parsed = parse_zkv_addr(addr)?;
+        AccountKey::Address(parsed) => {
             db_data
                 .import_account_ufvk(
                     db_name,

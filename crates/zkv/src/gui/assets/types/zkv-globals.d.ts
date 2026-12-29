@@ -373,6 +373,9 @@ declare global {
     roles(name: string): Promise<RolesResp>;
     funding(name: string, opts?: FundingOpts): Promise<FundingResp>;
     sync(name: string, mempool?: boolean): Promise<SyncResp>;
+    // Replace a wallet cache this build can't open (error code
+    // "rebuild_required"); the background sync then rescans it.
+    rebuild(name: string): Promise<OkResp>;
     setPause(name: string, paused: boolean): Promise<PauseResp>;
     setSettings(sync_workers: number): Promise<SettingsResp>;
     pauseAll(paused: boolean): Promise<PauseResp>;
