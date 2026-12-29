@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::FutureExt;
 use tracing::{debug, info, warn};
 use zecd::node::{Node, NodeBuilder};
 
@@ -29,6 +30,71 @@ const SYNC_WAIT_SLICE: Duration = Duration::from_millis(500);
 /// How long to wait between attempts to start a node whose datadir another
 /// process holds.
 const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How long to wait for a stalled node's actors before giving up on them.
+/// Longer than zecd's own 30-second deadline for one actor.
+const STALLED_SHUTDOWN: Duration = Duration::from_secs(45);
+
+/// When a running sync counts as stalled.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StallLimits {
+    /// How long the node may go without answering at all. Its wallet actor
+    /// answers between batches of work, so silence means the actor is stuck.
+    silent: Duration,
+    /// How long it may keep answering without getting any further. Much longer,
+    /// because the reported height stands still through some real work, such as
+    /// scanning the newest blocks before the older gap below them.
+    stuck: Duration,
+}
+
+pub(crate) const STALL_LIMITS: StallLimits = StallLimits {
+    silent: Duration::from_secs(5 * 60),
+    stuck: Duration::from_secs(30 * 60),
+};
+
+/// Running counts of a sync's signs of life; see
+/// [`super::SyncProgress::activity`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Activity {
+    pub(crate) answers: u64,
+    pub(crate) advances: u64,
+}
+
+/// Run `work`, dropping it and returning `None` once `activity` has stood still
+/// past `limits`.
+///
+/// This watches from outside `work` because a stuck sync cannot watch itself:
+/// `waitforsync` first asks the wallet actor for a pass and waits for the reply
+/// *before* its own timeout applies, so with a stuck actor it never returns.
+async fn unless_stalled<T>(
+    work: impl std::future::Future<Output = T>,
+    limits: StallLimits,
+    activity: impl Fn() -> Activity,
+) -> Option<T> {
+    tokio::pin!(work);
+    let mut last = activity();
+    let mut answered = tokio::time::Instant::now();
+    let mut advanced = answered;
+    let mut check = tokio::time::interval((limits.silent / 10).max(Duration::from_millis(1)));
+    loop {
+        tokio::select! {
+            out = &mut work => return Some(out),
+            _ = check.tick() => {}
+        }
+        let seen = activity();
+        let now = tokio::time::Instant::now();
+        if seen.answers != last.answers {
+            answered = now;
+        }
+        if seen.advances != last.advances {
+            advanced = now;
+        }
+        last = seen;
+        if now - answered >= limits.silent || now - advanced >= limits.stuck {
+            return None;
+        }
+    }
+}
 
 /// What a sync run found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +246,34 @@ impl Engine {
         wallet: &str,
         cancel: Option<CancelFlag>,
     ) -> Result<SyncOutcome, EngineError> {
+        // Started outside the watch: a first start can spend minutes migrating
+        // the wallet database, which must not be cut off.
+        self.node().await?;
+        let progress = self.progress_for(wallet);
+        let work = self.sync_wallet_unwatched(wallet, cancel);
+        match unless_stalled(work, STALL_LIMITS, || progress.activity()).await {
+            Some(out) => out,
+            None => {
+                warn!(
+                    "the sync of {wallet:?} on {} stopped making progress; stopping its node",
+                    self.db_name,
+                );
+                if tokio::time::timeout(STALLED_SHUTDOWN, self.shutdown())
+                    .await
+                    .is_err()
+                {
+                    warn!("the stalled node of {} is slow to stop", self.db_name);
+                }
+                Err(EngineError::Stalled)
+            }
+        }
+    }
+
+    async fn sync_wallet_unwatched(
+        &self,
+        wallet: &str,
+        cancel: Option<CancelFlag>,
+    ) -> Result<SyncOutcome, EngineError> {
         match self.sync_wallet_once(wallet, cancel.clone()).await {
             // A shared-scan node that has been up since before this member's
             // manifest was written does not know about it: the manifest
@@ -239,7 +333,7 @@ impl Engine {
 
             // Publish every observation, so a caller rendering progress sees
             // the scan advance rather than a bare "working" line.
-            progress.store(state.height, state.chain_tip);
+            progress.observe(state.height, state.chain_tip, state.pending_enhancements);
             if state.synced {
                 // A node is in hand and the member is imported, which is the
                 // one moment zkv can check its offline placement against the
@@ -258,6 +352,11 @@ impl Engine {
                     // between the scan finishing and the reply.
                     chain_tip: state.chain_tip.unwrap_or(state.height),
                 });
+            }
+            // A stopped node answers at once, without waiting out the slice, so
+            // looping on would spin.
+            if node.shutdown_signal().now_or_never().is_some() {
+                return Err(EngineError::Stopped);
             }
             if state.height != last_logged {
                 info!(scanned = state.height, tip = state.chain_tip, "syncing",);
@@ -492,6 +591,50 @@ mod tests {
         assert!(!is_locked(&anyhow::anyhow!(
             "account/keys binding mismatch"
         )));
+    }
+
+    const LIMITS: StallLimits = StallLimits {
+        silent: Duration::from_secs(300),
+        stuck: Duration::from_secs(1800),
+    };
+
+    /// The case that hung the GUI for two days: the node never answers.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_sync_is_given_up_on() {
+        let start = tokio::time::Instant::now();
+        let out = unless_stalled(std::future::pending::<()>(), LIMITS, Activity::default).await;
+        assert!(out.is_none());
+        let took = start.elapsed();
+        assert!(
+            took >= LIMITS.silent && took < LIMITS.silent * 2,
+            "{took:?}"
+        );
+    }
+
+    /// Answering without ever advancing is a stall too, on the longer limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_sync_that_answers_but_never_advances_is_given_up_on() {
+        let start = tokio::time::Instant::now();
+        let activity = || Activity {
+            answers: start.elapsed().as_secs(),
+            advances: 0,
+        };
+        let out = unless_stalled(std::future::pending::<()>(), LIMITS, activity).await;
+        assert!(out.is_none());
+        let took = start.elapsed();
+        assert!(took >= LIMITS.stuck && took < LIMITS.stuck * 2, "{took:?}");
+    }
+
+    /// However long a first sync takes, it is left alone while it advances.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_sync_that_advances_is_left_alone() {
+        let start = tokio::time::Instant::now();
+        let activity = || Activity {
+            answers: start.elapsed().as_secs() / 60,
+            advances: start.elapsed().as_secs() / 600,
+        };
+        let work = tokio::time::sleep(Duration::from_secs(24 * 3600));
+        assert!(unless_stalled(work, LIMITS, activity).await.is_some());
     }
 
     #[test]

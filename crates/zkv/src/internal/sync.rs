@@ -331,6 +331,9 @@ pub async fn read_sync_skippable(
     Ok(None)
 }
 
+/// Bound on [`read_sync_skippable`], which is a connection and one small call.
+const SKIP_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Bring the wallet up to date for a read, through the wallet engine.
 ///
 /// The one place the read-sync sequence lives: decide whether a scan can be
@@ -354,7 +357,13 @@ pub async fn read_sync(
     // up, so bringing it up is what makes the mempool visible at all, and
     // skipping would leave a cold caller with no view of it.
     if let Some(tolerance) = tolerance {
-        if let Some(height) = read_sync_skippable(db_name, conn, network, tolerance).await? {
+        let skippable = tokio::time::timeout(
+            SKIP_CHECK_TIMEOUT,
+            read_sync_skippable(db_name, conn, network, tolerance),
+        )
+        .await
+        .map_err(|_| anyhow!("timeout asking the lightwalletd server for the chain tip"))?;
+        if let Some(height) = skippable? {
             // Prune here too, not only after a scan. A skip means the wallet is
             // already near the tip, which is exactly when a broadcast written
             // moments ago has confirmed and its `pending.toml` row is ready to

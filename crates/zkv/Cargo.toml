@@ -134,6 +134,8 @@ zecd = { workspace = true }
 # Scratch data directories for tests that write a real keys.toml and read it
 # back (the wallet engine's adoption round-trip, in particular).
 tempfile = "3"
+# A paused clock, for the tests of what happens after minutes of silence.
+tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 default = ["transparent-inputs", "default-subscriber", "cli", "gui"]

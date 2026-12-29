@@ -40,7 +40,7 @@
 //! already builds one.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -126,6 +126,15 @@ pub enum EngineError {
         message: String,
         funds: Option<InsufficientFunds>,
     },
+
+    /// The sync went quiet for longer than `node::StallLimits` allows, so its
+    /// node was stopped. The next sync starts a fresh one.
+    #[error("the sync stopped making progress, so zkv ended it; the next one starts afresh")]
+    Stalled,
+
+    /// The node was stopped while this sync was waiting on it.
+    #[error("the wallet engine was stopped during the sync")]
+    Stopped,
 
     #[error(transparent)]
     Other(#[from] anyhow::Error),
@@ -256,6 +265,11 @@ pub enum EngineKind {
 pub struct SyncProgress {
     scanned: AtomicU32,
     tip: AtomicU32,
+    /// How many times the node has answered, and how many of those answers
+    /// showed it further along. What the stall check watches.
+    answers: AtomicU64,
+    advances: AtomicU64,
+    pending: AtomicU64,
 }
 
 impl SyncProgress {
@@ -273,6 +287,25 @@ impl SyncProgress {
     pub(crate) fn store(&self, scanned: u32, tip: Option<u32>) {
         self.scanned.store(scanned, Ordering::Relaxed);
         self.tip.store(tip.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// [`SyncProgress::store`] for an answer from the node, which also counts
+    /// it. The chain tip moving is not an advance: it does that on its own.
+    pub(crate) fn observe(&self, scanned: u32, tip: Option<u32>, pending: u64) {
+        let scan_moved = self.scanned.load(Ordering::Relaxed) != scanned;
+        let backlog_moved = self.pending.swap(pending, Ordering::Relaxed) != pending;
+        self.store(scanned, tip);
+        self.answers.fetch_add(1, Ordering::Relaxed);
+        if scan_moved || backlog_moved {
+            self.advances.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn activity(&self) -> node::Activity {
+        node::Activity {
+            answers: self.answers.load(Ordering::Relaxed),
+            advances: self.advances.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -386,5 +419,23 @@ mod tests {
         // "unknown" if the node stops reporting a tip.
         progress.store(1_250, None);
         assert_eq!(progress.read(), (1_250, None));
+    }
+
+    /// Only the scan or the memo backlog moving counts as an advance.
+    #[test]
+    fn a_moving_tip_is_an_answer_but_not_an_advance() {
+        let progress = SyncProgress::default();
+        progress.observe(100, Some(200), 5);
+        let start = progress.activity();
+
+        progress.observe(100, Some(201), 5);
+        let tip_only = progress.activity();
+        assert_eq!(tip_only.answers, start.answers + 1);
+        assert_eq!(tip_only.advances, start.advances);
+
+        progress.observe(100, Some(201), 4);
+        assert_eq!(progress.activity().advances, start.advances + 1, "backlog");
+        progress.observe(101, Some(201), 4);
+        assert_eq!(progress.activity().advances, start.advances + 2, "scan");
     }
 }

@@ -28,7 +28,6 @@ use std::time::Duration;
 use serde::Serialize;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, Semaphore};
-use tokio::task::JoinSet;
 
 use zcash_protocol::ShieldedPool;
 
@@ -36,7 +35,7 @@ use crate::{
     config::{Role, WalletConfig},
     data::{self, Network},
     db::{Confirmations, Database, FundingDirection, FundingResult, ZkvError},
-    internal::pending,
+    internal::{pending, sync::CancelFlag},
     protocol::{
         AuditResult, AuthRegistry, Authority, GrantedRole, HistoryResult, HistoryStatus, InitState,
         KeyPrefix, KeyState, Op, PendingOp, RevokedRole, RowOutcome, Scope,
@@ -655,12 +654,18 @@ pub struct Engine {
     sync_workers: AtomicUsize,
     /// Global pause: when set, the background loop halts entirely.
     paused_all: AtomicBool,
-    /// Cooperative cancel for the *current* auto-sync cycle's in-flight scans.
-    /// Set when a pause is toggled so scans already running abort promptly (the
-    /// per-db `paused` set and `paused_all` only gate which databases a cycle
-    /// *starts*); reset at the top of each cycle. Handed to `db.sync_cancellable`
-    /// as an [`Arc<AtomicBool>`] the blocking scan polls between block batches.
-    sync_cancel: Arc<AtomicBool>,
+    /// Cooperative cancel for the background syncs in flight. Pausing sets it
+    /// and puts a fresh one in its place (see [`Engine::cancel_in_flight`]), so
+    /// scans already running abort promptly while later ones start clean. (The
+    /// per-db `paused` set and `paused_all` only gate which databases a round
+    /// *starts*.)
+    sync_cancel: std::sync::Mutex<CancelFlag>,
+    /// Databases with a background sync running or queued. A round skips them,
+    /// so one slow or stuck sync delays only its own database.
+    in_flight: std::sync::Mutex<HashSet<String>>,
+    /// The worker slots background syncs share across rounds, with the worker
+    /// count they were made for.
+    sync_slots: std::sync::Mutex<(usize, Arc<Semaphore>)>,
     /// Memoized sidebar-summary inputs per database. `list_databases` is polled
     /// on a timer (every ~10s), and the counts it derives come from a full
     /// `load_state` replay per database, which dominates the poll's cost and
@@ -712,7 +717,12 @@ impl Engine {
             paused: std::sync::Mutex::new(HashSet::new()),
             sync_workers: AtomicUsize::new(DEFAULT_SYNC_WORKERS),
             paused_all: AtomicBool::new(false),
-            sync_cancel: Arc::new(AtomicBool::new(false)),
+            sync_cancel: Default::default(),
+            in_flight: std::sync::Mutex::new(HashSet::new()),
+            sync_slots: std::sync::Mutex::new((
+                DEFAULT_SYNC_WORKERS,
+                Arc::new(Semaphore::new(DEFAULT_SYNC_WORKERS)),
+            )),
             summary_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             sync_errors: Arc::new(std::sync::Mutex::new(HashMap::new())),
             sync_fail_counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -1733,7 +1743,7 @@ impl Engine {
         // range. Cancellation is cheap and safe for the other databases too:
         // they resume on the next cycle. Only worth signalling on pause.
         if paused {
-            self.sync_cancel.store(true, Ordering::Relaxed);
+            self.cancel_in_flight();
             // Pausing everything means the shared scan should stop too, and
             // stopping it releases its datadir lock so a CLI command can use
             // it. Detached because pausing is a button press and shutting a
@@ -1744,6 +1754,24 @@ impl Engine {
         PauseResp { paused }
     }
 
+    /// Stop every background sync now running or queued. Syncs started after
+    /// this are unaffected.
+    fn cancel_in_flight(&self) {
+        let old = std::mem::take(&mut *self.sync_cancel.lock().unwrap());
+        old.store(true, Ordering::Relaxed);
+    }
+
+    /// The worker slots, resized if the setting has changed. Syncs holding an
+    /// old slot finish on it.
+    fn sync_slots(&self) -> Arc<Semaphore> {
+        let workers = self.sync_workers.load(Ordering::Relaxed).max(1);
+        let mut slots = self.sync_slots.lock().unwrap();
+        if slots.0 != workers {
+            *slots = (workers, Arc::new(Semaphore::new(workers)));
+        }
+        slots.1.clone()
+    }
+
     /// Toggle the global "pause all syncing" switch. When on,
     /// [`Engine::run_auto_sync`] halts entirely. In-memory only.
     pub fn set_pause_all(&self, paused: bool) -> PauseResp {
@@ -1752,7 +1780,7 @@ impl Engine {
         // waiting for it to drain (a single slow database could otherwise keep
         // the CPU pegged for the rest of the cycle after the user hit pause).
         if paused {
-            self.sync_cancel.store(true, Ordering::Relaxed);
+            self.cancel_in_flight();
         }
         PauseResp { paused }
     }
@@ -1783,11 +1811,10 @@ impl Engine {
     }
 
     /// Detached background task: forever, sync every database that isn't
-    /// paused, up to `sync_workers` of them at a time. Per-cycle errors are
-    /// logged and never abort the loop. A single panicking sync can't kill
-    /// the task either (`run_blocking` turns a `JoinError` into [`ZkvError`],
-    /// and a worker that still panics is reported by `JoinSet::join_next` and
-    /// ignored).
+    /// paused, up to `sync_workers` of them at a time. Rounds do not wait for
+    /// each other, so a sync that takes long (or never ends) holds up only its
+    /// own database. Errors are logged and never abort the loop, and each sync
+    /// runs in a task of its own, so neither does a panic.
     pub async fn run_auto_sync(self: Arc<Self>) {
         // First run: provision the bundled "demo-oracles" watch-only database
         // once (best effort). Runs on a blocking thread like every other
@@ -1828,94 +1855,135 @@ impl Engine {
                 names.into_iter().filter(|n| !paused.contains(n)).collect()
             };
 
-            // Fresh cancel token for this cycle. A pause toggled mid-cycle flips
-            // it (see `set_pause`/`set_pause_all`) so in-flight scans abort; a
-            // new cycle only runs once syncing is unpaused, so clearing it here
-            // is safe.
-            self.sync_cancel.store(false, Ordering::Relaxed);
-
-            let workers = self.sync_workers.load(Ordering::Relaxed).max(1);
-            let sem = Arc::new(Semaphore::new(workers));
-            let mut set = JoinSet::new();
-            for name in names {
-                let engine = self.clone();
-                let sem = sem.clone();
-                set.spawn(async move {
-                    // Cap concurrency to `workers`.
-                    let _permit = sem.acquire_owned().await.expect("semaphore not closed");
-                    // A pause toggled while this database waited for a worker
-                    // slot means we should not start its scan at all. Re-checking
-                    // here (not just at cycle start) is what keeps the CPU from
-                    // staying pegged for a full cycle after the user hits pause.
-                    if engine.paused_all.load(Ordering::Relaxed)
-                        || engine.sync_cancel.load(Ordering::Relaxed)
-                        || engine.paused.lock().unwrap().contains(&name)
-                    {
-                        return;
-                    }
-                    // Serialize against same-db work (interactive writes, creates).
-                    let lock = engine.db_lock(&name);
-                    let _guard = lock.lock().await;
-                    let conn = engine.conn.clone();
-                    let cancel = engine.sync_cancel.clone();
-                    let label = name.clone();
-                    let result = run_blocking(move |h| {
-                        // Exclusion comes from the wallet engine's own datadir
-                        // lock now, so this must NOT take zkv's `DbLock` as
-                        // well: they are the same `.lock` file through separate
-                        // handles, and the node would fail to acquire what this
-                        // thread already holds. `skip_if_busy` keeps the
-                        // behaviour that matters here, which is to give up at
-                        // once and come back next cycle rather than stall a
-                        // worker thread on a database another process is using.
-                        let db = Database::open(&name, conn)?.skip_if_busy();
-                        h.block_on(db.sync_cancellable(Some(cancel)))
-                    })
-                    .await;
-                    // Record the failure for the GUI (the log line always stays
-                    // for the terminal). Only *persistent, meaningful* errors
-                    // surface as a banner: a benign self-healing transient is
-                    // dropped, and the rest must recur `SYNC_ERROR_THRESHOLD`
-                    // times, so a momentary blip can't flash a warning that
-                    // contradicts the "synced" bar.
-                    let clear = |engine: &Engine, label: &str| {
-                        engine.sync_errors.lock().unwrap().remove(label);
-                        engine.sync_fail_counts.lock().unwrap().remove(label);
-                    };
-                    match result {
-                        Ok(_) => clear(&engine, &label),
-                        Err(e) => {
-                            let raw = e.to_string();
-                            tracing::warn!("auto-sync {label}: {raw}");
-                            if is_benign_sync_error(&raw) {
-                                // Self-heals next cycle; the wallet stays synced.
-                                clear(&engine, &label);
-                            } else {
-                                let strikes = {
-                                    let mut c = engine.sync_fail_counts.lock().unwrap();
-                                    let n = c.entry(label.clone()).or_insert(0);
-                                    *n += 1;
-                                    *n
-                                };
-                                if strikes >= SYNC_ERROR_THRESHOLD {
-                                    engine
-                                        .sync_errors
-                                        .lock()
-                                        .unwrap()
-                                        .insert(label, friendly_sync_error(&raw));
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-            // Drain this cycle's workers before sleeping. JoinErrors (a worker
-            // panicked) are ignored so one bad db can't stop the loop.
-            while set.join_next().await.is_some() {}
-
+            self.start_syncs(names, |engine, name, cancel| async move {
+                let conn = engine.conn.clone();
+                run_blocking(move |h| {
+                    // Exclusion comes from the wallet engine's own datadir
+                    // lock now, so this must NOT take zkv's `DbLock` as
+                    // well: they are the same `.lock` file through separate
+                    // handles, and the node would fail to acquire what this
+                    // thread already holds. `skip_if_busy` keeps the
+                    // behaviour that matters here, which is to give up at
+                    // once and come back next round rather than stall a
+                    // worker thread on a database another process is using.
+                    let db = Database::open(&name, conn)?.skip_if_busy();
+                    h.block_on(db.sync_cancellable(Some(cancel)))
+                })
+                .await
+                .map(|_| ())
+            });
             tokio::time::sleep(AUTO_SYNC_INTERVAL).await;
         }
     }
+
+    /// Start `sync` in the background for each of `names` that has none in
+    /// flight, and return without waiting for any of them. The caller supplies
+    /// the sync itself so that the scheduling can be tested without a chain.
+    fn start_syncs<F, Fut>(self: &Arc<Self>, names: Vec<String>, sync: F)
+    where
+        F: Fn(Arc<Self>, String, CancelFlag) -> Fut + Clone + Send + 'static,
+        Fut: std::future::Future<Output = Result<(), ZkvError>> + Send + 'static,
+    {
+        let slots = self.sync_slots();
+        let cancel = self.sync_cancel.lock().unwrap().clone();
+        for name in names {
+            let Some(in_flight) = InFlight::claim(self, &name) else {
+                continue;
+            };
+            let engine = self.clone();
+            let slots = slots.clone();
+            let cancel = cancel.clone();
+            let sync = sync.clone();
+            tokio::spawn(async move {
+                let _in_flight = in_flight;
+                let _slot = slots.acquire_owned().await.expect("semaphore not closed");
+                // A pause toggled while this database waited for a slot means
+                // its scan should not start at all; this is what keeps the CPU
+                // from staying pegged after the user hits pause.
+                if cancel.load(Ordering::Relaxed)
+                    || engine.paused_all.load(Ordering::Relaxed)
+                    || engine.paused.lock().unwrap().contains(&name)
+                {
+                    return;
+                }
+                // Serialize against same-db work (interactive writes, creates).
+                // If some is running, come back next round instead of holding a
+                // slot other databases could use.
+                let lock = engine.db_lock(&name);
+                let Ok(_guard) = lock.try_lock() else {
+                    return;
+                };
+                let result = sync(engine.clone(), name.clone(), cancel).await;
+                engine.record_sync(&name, result);
+            });
+        }
+    }
+
+    /// Record a background sync's outcome for the GUI (the log line always
+    /// stays for the terminal). Only *persistent, meaningful* errors surface as
+    /// a banner: a benign self-healing transient is dropped, and the rest must
+    /// recur `SYNC_ERROR_THRESHOLD` times, so a momentary blip can't flash a
+    /// warning that contradicts the "synced" bar. A stall took minutes to
+    /// establish, so it is shown the first time.
+    fn record_sync(&self, name: &str, result: Result<(), ZkvError>) {
+        let clear = || {
+            self.sync_errors.lock().unwrap().remove(name);
+            self.sync_fail_counts.lock().unwrap().remove(name);
+        };
+        let Err(e) = result else {
+            clear();
+            return;
+        };
+        let raw = e.to_string();
+        tracing::warn!("auto-sync {name}: {raw}");
+        if is_benign_sync_error(&raw) {
+            // Self-heals next round; the wallet stays synced.
+            clear();
+            return;
+        }
+        let strikes = {
+            let mut counts = self.sync_fail_counts.lock().unwrap();
+            let n = counts.entry(name.to_owned()).or_insert(0);
+            *n += 1;
+            *n
+        };
+        if strikes >= SYNC_ERROR_THRESHOLD || is_stall(&e) {
+            self.sync_errors
+                .lock()
+                .unwrap()
+                .insert(name.to_owned(), friendly_sync_error(&raw));
+        }
+    }
+}
+
+/// Marks a database as having a background sync in flight, until dropped.
+struct InFlight {
+    engine: Arc<Engine>,
+    name: String,
+}
+
+impl InFlight {
+    /// `None` if the database already has one.
+    fn claim(engine: &Arc<Engine>, name: &str) -> Option<Self> {
+        let fresh = engine.in_flight.lock().unwrap().insert(name.to_owned());
+        fresh.then(|| InFlight {
+            engine: engine.clone(),
+            name: name.to_owned(),
+        })
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.engine.in_flight.lock().unwrap().remove(&self.name);
+    }
+}
+
+/// Whether a sync ended because it stopped making progress.
+fn is_stall(e: &ZkvError) -> bool {
+    use crate::engine::EngineError;
+    matches!(e, ZkvError::Other(e)
+        if matches!(e.downcast_ref::<EngineError>(), Some(EngineError::Stalled)))
 }
 
 /// The wire code of a [`ZkvError::Other`], for both GUI transports.
@@ -2653,6 +2721,90 @@ mod tests {
         let refused = data::open_wallet_db(&path, Network::Test).err().unwrap();
         assert_eq!(other_error_code(&refused), "rebuild_required");
         assert_eq!(other_error_code(&anyhow::anyhow!("disk on fire")), "error");
+    }
+
+    /// Poll until `done`, on tokio's paused clock.
+    async fn eventually(done: impl Fn() -> bool) {
+        for _ in 0..1000 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("never happened");
+    }
+
+    /// One sync that never ends must not stop the others, and must not be
+    /// started twice.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_sync_does_not_hold_up_other_databases() {
+        let engine = Engine::new(ConnectionArgs::default());
+        let runs: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let names = || vec!["hung".to_owned(), "fine".to_owned()];
+        let sync = {
+            let runs = runs.clone();
+            move |_: Arc<Engine>, name: String, _: CancelFlag| {
+                runs.lock().unwrap().push(name.clone());
+                async move {
+                    if name == "hung" {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(())
+                }
+            }
+        };
+        let count = |name: &str| runs.lock().unwrap().iter().filter(|n| *n == name).count();
+        for round in 1..=3 {
+            engine.start_syncs(names(), sync.clone());
+            eventually(|| count("fine") == round && engine.in_flight.lock().unwrap().len() == 1)
+                .await;
+        }
+        assert_eq!(count("hung"), 1);
+    }
+
+    /// Pausing stops what is running, and a sync started after the resume is
+    /// not cancelled along with it.
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_cancels_only_the_syncs_already_in_flight() {
+        let engine = Engine::new(ConnectionArgs::default());
+        let flags: Arc<std::sync::Mutex<Vec<CancelFlag>>> = Default::default();
+        let sync = {
+            let flags = flags.clone();
+            move |_: Arc<Engine>, _: String, cancel: CancelFlag| {
+                flags.lock().unwrap().push(cancel);
+                std::future::ready(Ok(()))
+            }
+        };
+        let started = |n| {
+            let (flags, engine) = (&flags, &engine);
+            move || flags.lock().unwrap().len() == n && engine.in_flight.lock().unwrap().is_empty()
+        };
+        engine.start_syncs(vec!["a".to_owned()], sync.clone());
+        eventually(started(1)).await;
+        engine.set_pause_all(true);
+        engine.set_pause_all(false);
+        engine.start_syncs(vec!["a".to_owned()], sync);
+        eventually(started(2)).await;
+        let flags = flags.lock().unwrap();
+        assert!(flags[0].load(Ordering::Relaxed));
+        assert!(!flags[1].load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_stall_is_shown_at_once_and_cleared_by_a_success() {
+        let engine = Engine::new(ConnectionArgs::default());
+        let shown = |name: &str| engine.sync_errors.lock().unwrap().get(name).cloned();
+        let stall = crate::db::map_engine_error(crate::engine::EngineError::Stalled);
+        engine.record_sync("a", Err(stall));
+        assert!(shown("a").unwrap().contains("stopped making progress"));
+        engine.record_sync("a", Ok(()));
+        assert_eq!(shown("a"), None);
+
+        let other = || Err(ZkvError::Other(anyhow::anyhow!("disk on fire")));
+        engine.record_sync("a", other());
+        assert_eq!(shown("a"), None, "one ordinary failure is not shown");
+        engine.record_sync("a", other());
+        assert_eq!(shown("a").as_deref(), Some("disk on fire"));
     }
 
     #[test]
