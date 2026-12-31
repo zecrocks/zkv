@@ -160,8 +160,8 @@ jobs:
             {"name":"zkv-cli-linux-arm64","kind":"cli","bin":"zkv","os":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu","label":"linux-arm64","arch":"arm64","platform":"linux"},
             {"name":"zkv-browser-linux-amd64","kind":"browser","bin":"zkv-browser","os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","label":"linux-amd64","arch":"amd64","platform":"linux"},
             {"name":"zkv-browser-linux-arm64","kind":"browser","bin":"zkv-browser","os":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu","label":"linux-arm64","arch":"arm64","platform":"linux"},
-            {"name":"zkv-cli-macos-arm64","kind":"cli","bin":"zkv","os":"macos-14","target":"aarch64-apple-darwin","label":"macos-arm64","arch":"arm64","platform":"macos"},
-            {"name":"zkv-browser-macos-arm64","kind":"browser","bin":"zkv-browser","os":"macos-14","target":"aarch64-apple-darwin","label":"macos-arm64","arch":"arm64","platform":"macos"},
+            {"name":"zkv-cli-macos-arm64","kind":"cli","bin":"zkv","os":"macos-15","target":"aarch64-apple-darwin","label":"macos-arm64","arch":"arm64","platform":"macos"},
+            {"name":"zkv-browser-macos-arm64","kind":"browser","bin":"zkv-browser","os":"macos-15","target":"aarch64-apple-darwin","label":"macos-arm64","arch":"arm64","platform":"macos"},
             {"name":"zkv-cli-windows-amd64","kind":"cli","bin":"zkv","os":"windows-2025","target":"x86_64-pc-windows-msvc","label":"windows-amd64","arch":"amd64","platform":"windows"},
             {"name":"zkv-browser-windows-amd64","kind":"browser","bin":"zkv-browser","os":"windows-2025","target":"x86_64-pc-windows-msvc","label":"windows-amd64","arch":"amd64","platform":"windows"}
           ]
